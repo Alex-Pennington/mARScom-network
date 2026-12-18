@@ -43,6 +43,7 @@ void Core::stop() {
     if (cfg_.instant_loopback) {
         std::lock_guard<std::mutex> g(mu_);
         dispatch_cv_.notify_one();
+        received_cv_.notify_all();
     }
     if (thread_.joinable()) thread_.join();
     modem_->stop();

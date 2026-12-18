@@ -148,8 +148,11 @@ void Core::handle_rx(const std::string& bytes) {
                 if (new_batch) save_ack();
             };
             // Never queue an ACK or invoke application callbacks before commit.
-            if (new_batch) store_.atomic(insert);
-            else insert();
+            if (new_batch) {
+                store_.atomic(insert);
+                ++received_generation_;
+                received_cv_.notify_all();
+            } else insert();
             if (log_fn_) log_fn_(f.id + ": " + event);
             read_codress(f.id, f.body);
             note_file(f.id, f.body);

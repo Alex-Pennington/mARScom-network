@@ -150,6 +150,12 @@ struct CoreStatus {
     LinkState link;           // socket empty: no link source
 };
 
+struct MessageView {
+    Message message;
+    std::optional<Store::OutReceipt> receipt;
+    std::optional<Store::ReceptionRow> reception;
+};
+
 class Core : public AleHost {
 public:
     Core(CoreConfig cfg, std::unique_ptr<ModemDriver> modem);
@@ -358,6 +364,7 @@ public:
     std::vector<Store::PendingHandout> pending_handouts();
     std::vector<Message> list(int limit);
     std::optional<Message> get(const std::string& id);
+    std::optional<MessageView> message_view(const std::string& id);
     // How a received row's burst was heard (docs/api.md, In box,
     // "reception"): its stored row, or nothing for a row with no block.
     std::optional<Store::ReceptionRow> reception(const std::string& id);
@@ -537,6 +544,8 @@ private:
     std::string loose_;                                   // bare text not yet cut into messages
     std::chrono::steady_clock::time_point last_loose_{};
     std::condition_variable dispatch_cv_;
+    std::condition_variable received_cv_;
+    uint64_t received_generation_ = 0;
     bool dispatch_pending_ = false;  // protected by mu_
     std::thread thread_;
     std::atomic<bool> running_{false};

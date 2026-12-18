@@ -46,6 +46,28 @@ std::optional<Message> Core::get(const std::string& id) {
     return store_.get(id);
 }
 
+std::optional<MessageView> Core::message_view(const std::string& id) {
+    std::unique_lock<std::mutex> lock(mu_);
+    auto m = store_.get(id);
+    if (!m && cfg_.instant_loopback && running_) {
+        // Give an in-flight delivery one poll interval. Release mu_ while
+        // waiting and do not restart the deadline for unrelated arrivals.
+        auto generation = received_generation_;
+        received_cv_.wait_for(lock, std::chrono::milliseconds(2), [&] {
+            if (!running_) return true;
+            if (generation == received_generation_) return false;
+            generation = received_generation_;
+            m = store_.get(id);
+            return m.has_value();
+        });
+    }
+    if (!m) return std::nullopt;
+    auto receipt = m->direction == "out" ? store_.out_receipt(id) : store_.receipt_for(id);
+    auto rec = store_.reception(id);
+    if (rec && rec->block.empty()) rec.reset();
+    return MessageView{std::move(*m), std::move(receipt), std::move(rec)};
+}
+
 std::optional<Store::ReceptionRow> Core::reception(const std::string& id) {
     std::lock_guard<std::mutex> g(mu_);
     auto r = store_.reception(id);

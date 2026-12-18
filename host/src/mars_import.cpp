@@ -863,6 +863,10 @@ std::vector<SheetResult> import_file(Ops& ops, const std::string& bytes, const s
         if (error) *error = "service: name the service these files are of";
         return out;
     }
+    struct RestoreService {
+        std::string previous;
+        ~RestoreService() { g_import_service.swap(previous); }
+    } restore{std::move(g_import_service)};
     g_import_service = service;
     std::vector<Table> tables;
     if (!read_tables(bytes, tables, error)) return out;
