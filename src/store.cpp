@@ -235,6 +235,17 @@ int64_t Store::next_counter(const std::string& key, int64_t wrap) {
     return s.i64(0);
 }
 
+void Store::atomic(const std::function<void()>& writes) {
+    exec("BEGIN IMMEDIATE");
+    try {
+        writes();
+        exec("COMMIT");
+    } catch (...) {
+        if (!sqlite3_get_autocommit(db_)) sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+        throw;
+    }
+}
+
 void Store::insert(const Message& m) {
     Stmt s(db_,
            "INSERT INTO messages(id, direction, src, dst, prec, body, state, attempts, created_at,"

@@ -108,7 +108,16 @@ void Core::handle_rx(const std::string& bytes) {
             }
             continue;
         }
-        if (store_.exists(f.id)) {
+        const bool duplicate = store_.exists(f.id);
+        const bool new_batch = cfg_.instant_loopback && !duplicate;
+        auto save_ack = [&] {
+            if (cfg_.send_acks && !to_all)
+                store_.frame_ack(f.id, "pending", "", true);
+            else
+                store_.frame_ack(f.id, "none", to_all ? "a broadcast: no station acks it" : "this station sends no ACKs",
+                                 true);
+        };
+        if (duplicate) {
             log(f.id, to_all ? "heard the broadcast from " + f.src + " again"
                              : "duplicate from " + f.src + ", acking again");
         } else {
@@ -122,10 +131,18 @@ void Core::handle_rx(const std::string& bytes) {
             m.state = "received";
             m.world = rx_service_;  // the service of the channel it was heard on
             m.created_at = m.updated_at = now_utc();
-            store_.insert(m);
-            tie_reception(f.id);
-            log(f.id, std::string("received ") + prec_name(f.prec) + " from " + f.src +
-                          (to_all ? " to all stations" : ""));
+            const auto event = without_dial_tags(std::string("received ") + prec_name(f.prec) + " from " +
+                                                  f.src + (to_all ? " to all stations" : ""));
+            auto insert = [&] {
+                store_.insert(m);
+                tie_reception(f.id);
+                record_event(f.id, event);
+                if (new_batch) save_ack();
+            };
+            // Never queue an ACK or invoke application callbacks before commit.
+            if (new_batch) store_.atomic(insert);
+            else insert();
+            if (log_fn_) log_fn_(f.id + ": " + event);
             read_codress(f.id, f.body);
             note_file(f.id, f.body);
             // Station keys that came over the air wait for the operator.
@@ -158,11 +175,7 @@ void Core::handle_rx(const std::string& bytes) {
             a.f.prec = f.prec;
             acks_.push_back(a);
             wake_loopback_locked();
-            // Its fate is kept beside the log (docs/api.md, qsl `frame_ack`).
-            store_.frame_ack(f.id, "pending", "", true);
-        } else {
-            store_.frame_ack(f.id, "none", to_all ? "a broadcast: no station acks it" : "this station sends no ACKs",
-                             true);
         }
+        if (!new_batch) save_ack();
     }
 }

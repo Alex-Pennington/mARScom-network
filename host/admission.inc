@@ -115,7 +115,6 @@ std::string Core::submit(const std::string& to, char prec, const std::string& bo
     m.link = o.link;
     m.payload_mode = o.payload_mode;
     m.transport = o.transport;
-    m.id = cfg_.station + "-" + std::to_string(store_.next_seq());
     m.direction = "out";
     m.src = source;
     m.dst = to;
@@ -128,10 +127,18 @@ std::string Core::submit(const std::string& to, char prec, const std::string& bo
             m.resend_of = original->resend_of.empty() ? original->id : original->resend_of;
     }
     m.created_at = m.updated_at = now_utc();
-    store_.insert(m);
+    const auto event = without_dial_tags(std::string(held ? "held " : "queued ") + prec_name(prec) +
+        " for " + to + " (" + m.world + (m.channel.empty() ? std::string() : ", channel " + m.channel) + ")");
+    auto insert = [&] {
+        m.id = cfg_.station + "-" + std::to_string(store_.next_seq());
+        store_.insert(m);
+        record_event(m.id, event);
+    };
+    // One durable admission before scheduler wakeup or external notification.
+    if (cfg_.instant_loopback) store_.atomic(insert);
+    else insert();
     if (!held) wake_loopback_locked();
-    log(m.id, std::string(held ? "held " : "queued ") + prec_name(prec) + " for " + to + " (" + m.world +
-                  (m.channel.empty() ? std::string() : ", channel " + m.channel) + ")");
+    if (log_fn_) log_fn_(m.id + ": " + event);
     return m.id;
 }
 

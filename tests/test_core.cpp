@@ -41,6 +41,33 @@ static std::string state_of(Core& c, const std::string& id) {
 
 int main() {
     fs::path dir = tmpdir();
+    // A failing frame-ACK write must not expose an unacknowledgeable inbox
+    // row. Retry can then insert the same id cleanly.
+    {
+        Store q((dir / "atomic.db").string());
+        Message m;
+        m.id = "A-1";
+        m.direction = "in";
+        m.state = "received";
+        sqlite3* fault = nullptr;
+        CHECK(sqlite3_open((dir / "atomic.db").c_str(), &fault) == SQLITE_OK);
+        CHECK(sqlite3_exec(fault, "CREATE TRIGGER reject_ack BEFORE INSERT ON frame_acks "
+                                  "BEGIN SELECT RAISE(ABORT, 'failed ack'); END", nullptr, nullptr, nullptr) == SQLITE_OK);
+        auto write = [&] {
+            CHECK(q.next_seq() == 1);
+            q.insert(m);
+            q.log_event(m.id, "received");
+            q.frame_ack(m.id, "pending", "", true);
+        };
+        bool failed = false;
+        try { q.atomic(write); } catch (const std::exception&) { failed = true; }
+        CHECK(failed && !q.exists(m.id) && q.events(0, 10).empty());
+        CHECK(sqlite3_exec(fault, "DROP TRIGGER reject_ack", nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(fault);
+        q.atomic(write);
+        Store reader((dir / "atomic.db").string());
+        CHECK(reader.exists(m.id) && reader.events(0, 10).size() == 1);
+    }
     // Reproduce an operator receipt racing with the instant modem's TX callback.
     // Let the peer's ACK through first and release the completion explicitly.
     {

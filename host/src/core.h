@@ -465,6 +465,7 @@ private:
     std::string link_format_locked(const std::string& station);
     // Every line goes through without_dial_tags first (no capture name with its
     // _<dial>kHz tag reaches the log).
+    void record_event(const std::string& msg_id, const std::string& text);
     void log(const std::string& msg_id, const std::string& text);
     std::string without_dial_tags(const std::string& text);
     void release_due_parts();  // caller holds mu_

@@ -80,6 +80,9 @@ public:
     // serial numbers). Kept in the meta table beside the id sequence.
     int64_t next_counter(const std::string& key, int64_t wrap);
 
+    // Synchronous, non-nesting batch. The caller must serialize access and
+    // publish effects outside the database only after this returns.
+    void atomic(const std::function<void()>& writes);
     void insert(const Message& m);
     bool exists(const std::string& id);
     // Deletes a message and its plain copy (purge). Its event lines stay.
