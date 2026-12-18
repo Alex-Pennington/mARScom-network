@@ -4,6 +4,7 @@ void Core::set_emcon(bool on) {
         if (emcon_ == on) return;
         emcon_ = on;
         store_.set_flag("emcon", on);
+        if (!on) wake_loopback_locked();
         log("", on ? "EMCON on: nothing is sent, acks included, until it is turned off"
                    : "EMCON off: the queue goes out again");
     }

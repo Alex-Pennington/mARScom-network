@@ -151,6 +151,7 @@ void Core::handle_rx(const std::string& bytes) {
             a.f.dst = f.src;
             a.f.prec = f.prec;
             acks_.push_back(a);
+            wake_loopback_locked();
             // Its fate is kept beside the log (docs/api.md, qsl `frame_ack`).
             store_.frame_ack(f.id, "pending", "", true);
         } else {

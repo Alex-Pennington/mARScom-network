@@ -14,7 +14,9 @@ ctest --test-dir build --output-on-failure
 
 Link the CMake target `network` to inherit the public include directory and standalone definitions. [test_network.cpp](tests/test_network.cpp) shows how to provide address-book and channel lookups to `resolve_route`, query the queue at a specific time, recover interrupted sends and reassemble SIS pieces. [test_frame.cpp](tests/test_frame.cpp) exercises framing.
 
-For the complete application paths, run the [Phase 5 verifier](https://github.com/Alex-Pennington/mARScom/blob/main/verify-phase5.sh) from the index checkout. Set `PHASE5_BUILD=1` for host tests or `PHASE5_TIME=1` for those tests and a new replay. Use a fresh destination.
+For the assembled appliance, use the [Phase 9 verifier](https://github.com/Alex-Pennington/mARScom/blob/main/verify-phase9.sh) with a fresh destination. Set `PHASE9_FULL=1` to rebuild and run the live checks.
+
+Only the zero-airtime practice pair enables `CoreConfig::instant_loopback`. Queue changes and pending ACKs wake the existing scheduler. It still checks precedence, radio silence and turnaround gaps. Timed work retains a 100 ms idle check. Controller and rate-limited links retain their original cadence.
 
 ## Ownership and test map
 

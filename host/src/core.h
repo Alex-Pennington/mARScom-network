@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -98,6 +99,8 @@ struct CoreConfig {
     // cores in one process share the host's files, and each needs its own
     // address in a service (docs/api.md, Services, "Each service's address on a send").
     std::map<std::string, std::string> own_address_files{};
+    // Only the zero-airtime practice pair opts in. Other transports keep their cadence.
+    bool instant_loopback = false;
 };
 
 // How submit queues a message (docs/api.md, "Services").
@@ -430,6 +433,7 @@ public:
 
 private:
     void loop();
+    void wake_loopback_locked();  // caller holds mu_
     void handle_rx(const std::string& bytes);
     void decode_in(const ModemDecode& d);
     // link = controller: one S_UNIDATA_INDICATION, one decoded bare 110A burst
@@ -517,6 +521,8 @@ private:
     std::chrono::steady_clock::time_point last_air_{};    // last send done or byte heard
     std::string loose_;                                   // bare text not yet cut into messages
     std::chrono::steady_clock::time_point last_loose_{};
+    std::condition_variable dispatch_cv_;
+    bool dispatch_pending_ = false;  // protected by mu_
     std::thread thread_;
     std::atomic<bool> running_{false};
     std::function<void(const std::string&)> log_fn_;

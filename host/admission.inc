@@ -40,6 +40,10 @@ void Core::start() {
 void Core::stop() {
     if (gk_) gk_->halt();
     if (!running_.exchange(false)) return;
+    if (cfg_.instant_loopback) {
+        std::lock_guard<std::mutex> g(mu_);
+        dispatch_cv_.notify_one();
+    }
     if (thread_.joinable()) thread_.join();
     modem_->stop();
 }
@@ -125,6 +129,7 @@ std::string Core::submit(const std::string& to, char prec, const std::string& bo
     }
     m.created_at = m.updated_at = now_utc();
     store_.insert(m);
+    if (!held) wake_loopback_locked();
     log(m.id, std::string(held ? "held " : "queued ") + prec_name(prec) + " for " + to + " (" + m.world +
                   (m.channel.empty() ? std::string() : ", channel " + m.channel) + ")");
     return m.id;

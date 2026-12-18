@@ -222,10 +222,26 @@ void Core::tick() {
     }
 }
 
+// Coalesce arrivals between scheduler passes. Only loop() calls tick for a
+// wakeup, so the same lock, precedence, EMCON and gap checks still apply.
+void Core::wake_loopback_locked() {
+    if (!cfg_.instant_loopback) return;
+    dispatch_pending_ = true;
+    dispatch_cv_.notify_one();
+}
+
 void Core::loop() {
     while (running_) {
         guarded("tick", [this] { tick(); });
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        constexpr auto interval = std::chrono::milliseconds(100);
+        if (!cfg_.instant_loopback) {
+            std::this_thread::sleep_for(interval);
+            continue;
+        }
+        // Keep a bounded idle wait for timed retries and housekeeping.
+        std::unique_lock<std::mutex> lock(mu_);
+        dispatch_cv_.wait_for(lock, interval, [this] { return !running_ || dispatch_pending_; });
+        dispatch_pending_ = false;
     }
 }
 
@@ -235,6 +251,7 @@ void Core::handle_tx_done(bool ok, const std::string& err) {
     Frame f = *on_air_;
     const bool plain = on_air_plain_;
     on_air_.reset();
+    wake_loopback_locked();  // drain work queued while the modem was busy
     on_air_plain_ = false;
     last_air_ = std::chrono::steady_clock::now();
     const std::string burst = ok ? written_burst_ : std::string();

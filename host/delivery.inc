@@ -91,6 +91,7 @@ bool Core::release(const std::string& id, std::string* error) {
     if (Route rt = route_for(m->world.empty() ? std::string("(none)") : m->world, m->dst, m->channel); !rt.ok)
         return refuse(error, rt.refusal);
     store_.set_state(id, "queued");
+    wake_loopback_locked();
     // The operator's own from here: no standing grant keys it, only a y.
     store_.set_key_mode(id, "");
     // Its y answered n puts it back on hold.
@@ -142,6 +143,7 @@ bool Core::requeue(const std::string& id, std::string* error) {
     overdue_.erase(id);
     if (m->state == "expired") no_expire_.insert(id);
     store_.requeue(id, false);
+    wake_loopback_locked();
     // The operator's own from here: no standing grant keys it, only a y.
     store_.set_key_mode(id, "");
     key_retry_.erase(id);
