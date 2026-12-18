@@ -90,6 +90,47 @@ int main() {
         Store reader((dir / "atomic.db").string());
         CHECK(reader.exists(m.id) && reader.events(0, 10).size() == 1);
     }
+    // A refusing instant modem must see the durable attempt on a separate
+    // connection. It never completes TX, so no send or ACK may be counted.
+    {
+        struct Refusing : LoopbackModem {
+            sqlite3* reader = nullptr;
+            std::atomic<bool> observed{false};
+            bool send(const std::string&) override {
+                sqlite3_stmt* q = nullptr;
+                CHECK(sqlite3_prepare_v2(reader,
+                    "SELECT count(*) FROM messages m JOIN events e ON e.msg_id=m.id "
+                    "WHERE m.state='sending' AND m.attempts=1 AND e.text='sending, attempt 1'",
+                    -1, &q, nullptr) == SQLITE_OK);
+                CHECK(sqlite3_step(q) == SQLITE_ROW);
+                observed = sqlite3_column_int(q, 0) == 1;
+                sqlite3_finalize(q);
+                hold(true);
+                return false;
+            }
+        };
+        const auto path = (dir / "dispatch.db").string();
+        LoopbackModem peer;
+        auto modem = std::make_unique<Refusing>();
+        auto* gate = modem.get();
+        LoopbackModem::connect(*gate, peer);
+        auto cfg = on_mars_link(CoreConfig{"A", path, 3, 1, true});
+        cfg.instant_loopback = true;
+        Core sender(cfg, std::move(modem));
+        sender.set_services(test_services());
+        CHECK(sqlite3_open_v2(path.c_str(), &gate->reader, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+        sender.start();
+        std::string error;
+        auto id = sender.submit("B", 'R', "REFUSAL", &error, SendOpts::in("mars"));
+        CHECK(!id.empty());
+        CHECK(wait_for([&] { return gate->observed && state_of(sender, id) == "queued"; }));
+        auto msg = sender.get(id);
+        CHECK(msg && msg->attempts == 1 && msg->sends == 0 && msg->next_try_at > 0);
+        CHECK(msg->last_error == "modem would not start the send");
+        sender.stop();
+        sqlite3_close(gate->reader);
+    }
+
     // Reproduce an operator receipt racing with the instant modem's TX callback.
     // Let the peer's ACK through first and release the completion explicitly.
     {

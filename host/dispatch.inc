@@ -212,16 +212,28 @@ void Core::tick() {
             return;
         }
     }
-    store_.mark_sending(f.id);
+    const auto attempt = std::string(plain ? "sending as plain text" : "sending") + ", attempt " +
+                         std::to_string(next->attempts + 1) +
+                         (next->sends ? " (sent " + std::to_string(next->sends) + " time(s) before)" : "");
+    if (cfg_.instant_loopback) {
+        // This records the attempt, never completion. Commit before the modem
+        // can deliver to a peer. No callback or modem I/O inside the transaction.
+        store_.atomic([&] {
+            store_.mark_sending(f.id);
+            store_.log_event(f.id, attempt);
+        });
+    } else {
+        store_.mark_sending(f.id);
+    }
     if (modem_->send(bytes)) {
         sent_with_ack_waiting_ = !acks_.empty();
         on_air_ = f;
         on_air_plain_ = plain;
-        log(f.id, std::string(plain ? "sending as plain text" : "sending") + ", attempt " +
-                      std::to_string(next->attempts + 1) +
-                      (next->sends ? " (sent " + std::to_string(next->sends) + " time(s) before)" : ""));
+        if (!cfg_.instant_loopback) log(f.id, attempt);
+        else if (log_fn_) log_fn_(f.id + ": " + attempt);
     } else {
         store_.schedule_retry(f.id, now_utc() + 2, "modem would not start the send");
+        if (cfg_.instant_loopback) log(f.id, "modem would not start the send");
     }
 }
 
