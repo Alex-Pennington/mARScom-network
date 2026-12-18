@@ -77,10 +77,11 @@ struct Store::CountQueries {
 // connections. Finish the statement before replying so commit errors propagate.
 struct Store::SerialQuery {
     std::mutex mu;
-    Stmt write;
+    Stmt write, seed;
     explicit SerialQuery(sqlite3* db)
-        : write(db, "INSERT INTO meta(key,value) VALUES(?,1) ON CONFLICT(key) DO UPDATE SET "
-                    "value=CASE WHEN ? IS NOT NULL AND value>=? THEN 1 ELSE value+1 END RETURNING value") {}
+        : write(db, "UPDATE meta SET value=CASE WHEN ?2 IS NOT NULL AND value>=?2 "
+                    "THEN 1 ELSE value+1 END WHERE key=?1 RETURNING value"),
+          seed(db, "INSERT OR IGNORE INTO meta(key,value) VALUES(?,0)") {}
     int64_t next(const std::string& key, std::optional<int64_t> wrap) {
         std::lock_guard<std::mutex> lock(mu);
         struct Reset {
@@ -88,8 +89,15 @@ struct Store::SerialQuery {
             ~Reset() { stmt.reset(); stmt.clear_bindings(); }
         } reset{write};
         write.bind(1,key);
-        if (wrap) write.bind(2,*wrap).bind(3,*wrap);
-        if (!write.step()) throw std::runtime_error("missing counter");
+        if (wrap) write.bind(2,*wrap);
+        if (!write.step()) {
+            // A new key must run the same UPDATE triggers as an existing
+            // counter. Reset retains bindings. Never reset a competing seed.
+            write.reset();
+            Reset release{seed};
+            seed.bind(1,key).step();
+            if (!write.step()) throw std::runtime_error("missing counter");
+        }
         auto value = write.i64(0);
         if (write.step()) throw std::runtime_error("multiple counters");
         return value;
