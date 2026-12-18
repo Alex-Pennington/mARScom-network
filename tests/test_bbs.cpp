@@ -164,6 +164,49 @@ int main() {
     fs::path dir = fs::temp_directory_path() / ("pna_bbs_" + std::to_string(::getpid()));
     fs::remove_all(dir);
     fs::create_directories(dir);
+    // An abort on the scan cursor rolls back the whole passive batch.
+    // A second pump must record each inbound ID exactly once.
+    {
+        const auto path = (dir / "passive.db").string();
+        Core receiver(mars_link(CoreConfig{"AAM499", path, 3, 1, true}), std::make_unique<LoopbackModem>(0));
+        receiver.set_services(test_services());
+        bbs::Engine engine(receiver);
+        Store inbox(path);
+        sqlite3* audit = nullptr;
+        CHECK(sqlite3_open(path.c_str(), &audit) == SQLITE_OK);
+        auto count = [&] {
+            sqlite3_stmt* q = nullptr;
+            CHECK(sqlite3_prepare_v2(audit, "SELECT count(*) FROM bbs_seen", -1, &q, nullptr) == SQLITE_OK);
+            CHECK(sqlite3_step(q) == SQLITE_ROW);
+            int n = sqlite3_column_int(q, 0);
+            sqlite3_finalize(q);
+            return n;
+        };
+        for (int i = 1; i <= 3; ++i) {
+            Message m;
+            m.id = "AAR9AA-" + std::to_string(i);
+            m.direction = "in";
+            m.world = "mars";
+            m.src = "AAR9AA";
+            m.dst = "AAM499";
+            m.body = traffic("AAM499", "AAR9AA", i, "PASSIVE");
+            m.state = "received";
+            inbox.insert(m);
+            inbox.log_event(m.id, "received");
+            inbox.log_event(m.id, "duplicate event");
+        }
+        CHECK(sqlite3_exec(audit, "CREATE TRIGGER reject_cursor BEFORE UPDATE ON bbs_meta "
+                                  "WHEN NEW.k='scan_after' BEGIN SELECT RAISE(ABORT,'cursor'); END",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+        bool failed = false;
+        try { engine.pump(); } catch (const std::exception&) { failed = true; }
+        CHECK(failed && count() == 0);
+        CHECK(sqlite3_exec(audit, "DROP TRIGGER reject_cursor", nullptr, nullptr, nullptr) == SQLITE_OK);
+        engine.pump();
+        engine.pump();
+        CHECK(count() == 3);
+        sqlite3_close(audit);
+    }
     auto ma = std::make_unique<LoopbackModem>(0);
     auto mb = std::make_unique<LoopbackModem>(0);
     auto mc = std::make_unique<LoopbackModem>(0);

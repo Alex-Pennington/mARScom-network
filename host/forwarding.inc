@@ -196,13 +196,21 @@ std::vector<Routed> Engine::routed(int limit) {
 
 // ---- the pump ----
 
-void Engine::process(const std::string& id) {
+void Engine::process(const std::string& id, std::set<std::string>& passive) {
+    if (passive.count(id)) return;
     {
+        Stmt q(db_, "SELECT 1 FROM bbs_seen WHERE msg_id = ?");
+        q.bind(1, id);
+        if (q.step()) return;
+    }
+    // A read alone cannot authorize an action. Win a durable claim first,
+    // including for refusals and commands heard with machine mode off.
+    auto claim = [&] {
         Stmt q(db_, "INSERT OR IGNORE INTO bbs_seen (msg_id) VALUES (?)");
         q.bind(1, id);
         q.step();
-        if (sqlite3_changes(db_) == 0) return;  // looked at already
-    }
+        return sqlite3_changes(db_) != 0;
+    };
     Held h;
     {
         Stmt q(db_, "SELECT src, dst, prec, body, state, created_at FROM messages WHERE id = ? AND direction = 'in'");
@@ -217,11 +225,15 @@ void Engine::process(const std::string& id) {
         h.state = q.text(4);
         h.created = q.i64(5);
     }
-    if (h.state != "received" && h.state != "overheard") return;
+    if (h.state != "received" && h.state != "overheard") {
+        claim();
+        return;
+    }
     // No machine answer, QSL or route for traffic of a service whose table
     // allows no machine mode.
     answer_service_ = msg_service(id);
     if (std::string why = world_block(id, h.src); !why.empty()) {
+        if (!claim()) return;
         core_.note("BBS: " + id + " not answered or routed: " + why);
         return;
     }
@@ -250,12 +262,7 @@ void Engine::process(const std::string& id) {
             q.bind(1, id);
             settled = q.step();
         }
-        if (!settled) {
-            Stmt d(db_, "DELETE FROM bbs_seen WHERE msg_id = ?");
-            d.bind(1, id);
-            d.step();
-            return;
-        }
+        if (!settled) return;  // Leave unclaimed for the decipher event.
     }
     {
         std::string first = trim(text.substr(0, text.find_first_of("\r\n")));
@@ -287,6 +294,7 @@ void Engine::process(const std::string& id) {
         acp201::Chat c;
         if (h.state == "received" && acp201::parse(first, c, nullptr) && to_our_cm(first_word_of(c.to)) &&
             c.kind != acp201::Kind::Receipt) {
+            if (!claim()) return;
             if (!s.machine_mode) {
                 core_.note("BBS: machine command from " + strip_cm(c.from) + " not answered: machine mode is off");
                 return;
@@ -296,6 +304,13 @@ void Engine::process(const std::string& id) {
         }
     }
 
+    // No reply, routing, or other side effect remains for passive traffic.
+    // Commit these IDs with the scan cursor, outside all Core calls.
+    if (!s.routing && !s.machine_mode) {
+        passive.insert(id);
+        return;
+    }
+    if (!claim()) return;
     // Traffic: auto QSL for plain traffic (it gets no ack on the air), then routing.
     received::Message rm;
     if (!received::parse(h.body, rm, nullptr)) return;
@@ -360,17 +375,34 @@ void Engine::pump() {
         s.bind(1, after);
         while (s.step()) ev.push_back({s.i64(0), s.text(1)});
     }
+    std::set<std::string> passive;
     for (auto& [seq, id] : ev) {
         after = seq;
         if (!id.empty()) {
             try {
-                process(id);
+                process(id, passive);
             } catch (const std::exception& e) {
                 core_.note(std::string("BBS: ") + e.what() + " on " + id);
             }
         }
     }
-    if (!ev.empty()) set_meta("scan_after", std::to_string(after));
+    if (!passive.empty()) {
+        exec("BEGIN IMMEDIATE");
+        try {
+            for (const auto& id : passive) {
+                Stmt q(db_, "INSERT OR IGNORE INTO bbs_seen (msg_id) VALUES (?)");
+                q.bind(1, id);
+                q.step();
+            }
+            set_meta("scan_after", std::to_string(after));
+            exec("COMMIT");
+        } catch (...) {
+            if (!sqlite3_get_autocommit(db_)) sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+            throw;
+        }
+    } else if (!ev.empty()) {
+        set_meta("scan_after", std::to_string(after));
+    }
 
     // QSLs whose delay is up.
     auto now = std::chrono::steady_clock::now();
