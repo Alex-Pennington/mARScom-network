@@ -1072,6 +1072,7 @@ void GaleKey::granted(const Held& h, const GaleKeyReply& r, int busy) {
     {
         std::lock_guard<std::mutex> g(mu_);
         if (on) {
+            if (h.mode == "machine") ++machine_epoch_;
             standing_[h.mode] = true;
             standing_service_[h.mode] = h.service;
             failed_.erase(h.mode);
@@ -1359,6 +1360,13 @@ std::vector<std::string> GaleKey::forget_service(const std::string& service) {
     return off;
 }
 
+uint64_t GaleKey::machine_epoch(const std::string& service) {
+    std::lock_guard<std::mutex> g(mu_);
+    auto held = standing_service_.find("machine");
+    return !service.empty() && standing_.count("machine") && held != standing_service_.end() &&
+           held->second == service ? machine_epoch_ : 0;
+}
+
 bool GaleKey::standing_on(const std::string& mode) {
     std::lock_guard<std::mutex> g(mu_);
     auto it = standing_.find(mode);
@@ -1376,6 +1384,8 @@ std::vector<std::string> GaleKey::standing() {
 GaleKeyReply GaleKey::key_standing_now(const KeyItem& it, const std::string& mode) {
     if (mode == "ale_follow_on") return not_reached("the ALE follow-on grant is for the controller's reply only");
     if (!core_standing_mode(mode) || !standing_on(mode)) return not_reached("standing " + mode + " is off");
+    if (mode == "machine" && it.machine_epoch && machine_epoch(it.service) != it.machine_epoch)
+        return not_reached("receipt belongs to an expired machine grant");
     if (sis_) {
         GaleKeyReply r = send_key(it, "", "", mode);
         note(it.msg_id, "handed " + it.burst + " (" + it.service + ") to the station controller on SAP 14 under standing " +

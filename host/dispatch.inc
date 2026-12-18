@@ -147,6 +147,9 @@ void Core::tick() {
         if (modem_->send(a.raw.empty() ? encode(a.f) : a.raw + "\r\n")) {
             acks_.pop_front();
             sent_with_ack_waiting_ = false;
+            answer_service_ = a.world;
+            answer_epoch_ = a.machine_epoch;
+            on_air_orderwire_ = a.orderwire;
             on_air_ = a.f;
             on_air_plain_ = !a.raw.empty();
             if (a.orderwire) log("", "orderwire to " + a.f.dst + ": " + a.raw);
@@ -258,7 +261,7 @@ void Core::handle_tx_done(bool ok, const std::string& err) {
     written_burst_.clear();
 
     if (f.type == FrameType::Ack) {
-        const bool ow = f.id.compare(0, 3, "OW-") == 0;
+        const bool ow = on_air_orderwire_;
         if (!ok) log(ow ? "" : f.id, (ow ? "orderwire to " : "ack to ") + f.dst + " failed: " + err);
         if (!ow) {
             if (!ok) store_.frame_ack(f.id, "failed", err.empty() ? "the modem gave no reason" : err);
@@ -268,15 +271,19 @@ void Core::handle_tx_done(bool ok, const std::string& err) {
         if (ok && !burst.empty()) {
             // Written to the outbox, not on the air: the controller keys it under
             // standing machine (key_answers), on the channel the radio is on.
-            // It takes the service of the message it answers; an orderwire, or
-            // an ACK of something not held, that of the station it goes to in
-            // the book. None: it is never keyed (docs/api.md, ACK and orderwire).
+            // A later grant cannot authorize accumulated transport receipts.
+            if (!ow && gk_ && (!answer_epoch_ || gk_->machine_epoch(answer_service_) != answer_epoch_)) {
+                store_.frame_ack(f.id, "refused", "no matching machine grant at reception");
+                log(f.id, "receipt discarded: no matching machine grant at reception");
+                modem_->drop_burst(burst);
+                return;
+            }
             AnswerBurst a;
             a.about = ow ? std::string() : f.id;
             a.what = (ow ? "orderwire to " : "ack to ") + f.dst;
             a.dst = f.dst;
-            auto m = ow ? std::nullopt : store_.get(f.id);
-            a.world = m ? m->world : route_for("", f.dst).service;
+            a.world = answer_service_;
+            a.machine_epoch = answer_epoch_;
             a.channel = sis_link() ? std::string() : radio_label_locked();  // the controller chooses it
             answer_bursts_[burst] = a;
             log(a.about, a.what + " written to the outbox as " + burst +

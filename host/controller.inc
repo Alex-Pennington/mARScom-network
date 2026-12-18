@@ -201,6 +201,8 @@ void Core::key_answers(bool machine_on) {
             continue;
         }
         std::string why = auto_refusal(a.dst, a.world, "machine");
+        if (a.machine_epoch && gk_->machine_epoch(a.world) != a.machine_epoch)
+            why = "receipt belongs to an expired machine grant";
         if (why.empty() && a.channel.empty() && !sis_link())
             why = "the controller reported no channel when it was written: never handed down";
         if (why.empty())
@@ -215,9 +217,12 @@ void Core::key_answers(bool machine_on) {
         }
         ++it;
         if (!machine_on || now < a.retry) continue;
+        // Bind operator orderwires to the active service grant when selected.
+        const auto epoch = gk_->machine_epoch(a.world);
+        if (!epoch || (a.machine_epoch && a.machine_epoch != epoch)) continue;
         a.queued = true;
         gk_->key_standing(
-            KeyItem{a.about, burst, a.world, a.channel, a.dst}, "machine",
+            KeyItem{a.about, burst, a.world, a.channel, a.dst, false, {}, {}, {}, epoch}, "machine",
             [this](const KeyItem& it) {
                 std::lock_guard<std::mutex> g(mu_);
                 auto x = answer_bursts_.find(it.burst);
@@ -225,6 +230,7 @@ void Core::key_answers(bool machine_on) {
                 x->second.queued = false;
                 if (emcon_ || x->second.asked || !auto_refusal(x->second.dst, x->second.world, "machine").empty())
                     return false;
+                if (it.machine_epoch && gk_->machine_epoch(it.service) != it.machine_epoch) return false;
                 // The route function again, as it goes.
                 if (!route_for(x->second.world, x->second.dst, x->second.channel).ok) return false;
                 x->second.asked = true;

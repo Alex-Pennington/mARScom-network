@@ -173,6 +173,7 @@ void Core::handle_rx(const std::string& bytes) {
             a.f.src = f.dst;  // the address it was sent to: this station's in that service
             a.f.dst = f.src;
             a.f.prec = f.prec;
+            if (gk_) a.machine_epoch = gk_->machine_epoch(a.world);
             acks_.push_back(a);
             wake_loopback_locked();
         }

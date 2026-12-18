@@ -1251,15 +1251,15 @@ int main() {
         // A message to us, heard on P1 (the capture's sidecar names it).
         Frame in;
         in.type = FrameType::Msg;
-        in.id = "FARSTN-7";
+        in.id = "OW-7";
         in.src = "FARSTN";
         in.dst = "FFF";
         in.prec = 'R';
         in.body = "HELLO FFF";
         hear("in_5000kHz", in, "P1");
-        CHECK(wait_for([&] { return s.core->answer_bursts() == 1; }, 10000));
+        CHECK(wait_for([&] { return has(s.events_text(), "receipt discarded: no matching machine grant"); }, 10000));
         {
-            auto m = s.core->get("FARSTN-7");
+            auto m = s.core->get("OW-7");
             CHECK(m && m->world == "mars");
         }
         // One heard on an amateur channel is of the amateur service, and no
@@ -1273,7 +1273,9 @@ int main() {
         CHECK(s.core->get("TEST-HAM3-1")->world == "amateur");
         std::string err;
         CHECK(s.core->orderwire("FARSTN", "QSL QRU", &err));
-        CHECK(wait_for([&] { return s.core->answer_bursts() >= 2; }, 10000));
+        CHECK(s.core->orderwire("ALL", "QRV", &err, "mars"));
+        CHECK(s.core->orderwire("NOBOOK", "QRV", &err, "mars"));
+        CHECK(wait_for([&] { return s.core->answer_bursts() == 3; }, 10000));
         const int written_answers = static_cast<int>(s.core->answer_bursts());
         CHECK(answers() == written_answers);
         // Machine off: never asked, routing on or not.
@@ -1282,9 +1284,15 @@ int main() {
         CHECK(f.count("key") == 0);
         // Machine on: the MARS ones keyed under it; the amateur one never.
         CHECK(grant("machine"));
-        CHECK(wait_for([&] { return f.count("key") == 2; }, 5000));
+        // No pre-grant transport ACK. A fresh frame under the grant is authorized.
+        CHECK(wait_for([&] { return f.count("key") == 3; }, 5000));
+        std::this_thread::sleep_for(std::chrono::milliseconds(350));
+        CHECK(f.count("key") == 3);
+        in.id = "FARSTN-9";
+        hear("fresh_5000kHz", in, "P1");
+        CHECK(wait_for([&] { return f.count("key") == 4; }, 5000));
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        CHECK(f.count("key") == 2);
+        CHECK(f.count("key") == 4);
         {
             std::lock_guard<std::mutex> g(f.mu);
             for (auto& r : f.got) {
@@ -1298,7 +1306,7 @@ int main() {
         CHECK(has(ev, "orderwire to FARSTN written to the outbox"));
         CHECK(wait_for([&] { return has(s.events_text(), ") keyed by gale-key"); }, 5000));
         // Its result changes no message: the one acked stays as it was.
-        auto heard = s.core->get("FARSTN-7");
+        auto heard = s.core->get("OW-7");
         CHECK(heard && heard->state == "received");
 
         // An ACK of a message with no service (a station not in the book, heard
@@ -1316,7 +1324,7 @@ int main() {
             CHECK(wait_for([&] { return has(s.events_text(), "not sent to TEST-HAM5: it has no service"); },
                            10000));
             std::this_thread::sleep_for(std::chrono::milliseconds(600));
-            CHECK(f.count("key") == 2 && !has(s.events_text(), "ack to TEST-HAM5 written"));
+            CHECK(f.count("key") == 4 && !has(s.events_text(), "ack to TEST-HAM5 written"));
             (void)before_n;
         }
         // An ACK of a MARS message written while the controller reported an
@@ -1331,7 +1339,7 @@ int main() {
                                         s.core->get("FARSTN-8").has_value(); },
                            10000));
             std::this_thread::sleep_for(std::chrono::milliseconds(800));
-            CHECK(f.count("key") == 2);
+            CHECK(f.count("key") == 4);
             CHECK(has(s.events_text(), "crossing: a mars message on an amateur channel (AMX)"));
             s.set_channel(f, "P1");
         }
@@ -1345,7 +1353,7 @@ int main() {
         CHECK(ok(call(*s.core, {{"cmd", "book_put"}, {"name", "TEST HAM Y"}, {"call", "TEST-HAM4"}, {"world", "amateur"}})));
         CHECK(grant("machine"));
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        CHECK(f.count("key") == 2);
+        CHECK(f.count("key") == 4);
         CHECK(has(s.events_text(), "TEST-HAM4 is a station of the amateur service"));
         // A burst that will never be keyed is not held: answers_written goes back.
         CHECK(wait_for([&] { return s.core->answer_bursts() == before; }, 3000));

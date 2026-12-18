@@ -427,6 +427,12 @@ static void drill(const fs::path& dir) {
         r = call(*A.core, {{"cmd", "book_put"}, {"world", "mars"}, {"name", call_}, {"call", call_}, {"note", "practice member, made up"}});
         CHECK(ok(r));
     }
+    fs::path plans = A.core->db_path() + ".plans";
+    fs::create_directory(plans);
+    fs::permissions(plans, fs::perms::owner_all);
+    auto plan = plans / "mars.STA-B.source";
+    std::ofstream(plan) << "P1 5000000\n";
+    fs::permissions(plan, fs::perms::owner_read | fs::perms::owner_write);
     radio_a->hold(true);
     r = form(*A.core, "BUNDLE_SEND", {{"to", "STA-B"}, {"label", "grown region"}});
     CHECK(ok(r));
@@ -434,7 +440,7 @@ static void drill(const fs::path& dir) {
     int bof = static_cast<int>(num(bs, "parts"));
     std::vector<std::string> bids;
     for (auto& x : arr(bs, "ids")) bids.push_back(x.s);
-    CHECK(bof >= 2 && static_cast<int>(bids.size()) == bof && str(bs, "frequencies") == "none_held");
+    CHECK(bof >= 2 && static_cast<int>(bids.size()) == bof && str(bs, "frequencies") == "sealed");
     std::cerr << "  bundle of 260 entries in " << bof << " parts\n";
     lose(A, *radio_a, bids, {bof});  // the last part is lost
     CHECK(wait_for([&] { return str(waiting(*B.core), "kind") == "bundle" && num(waiting(*B.core), "have") == bof - 1; }));
@@ -456,7 +462,7 @@ static void drill(const fs::path& dir) {
     CHECK(ok(form(*A.core, "PARTS_REPEAT", {{"id", rid}})));
     CHECK(wait_for([&] { return arr(call(*B.core, {{"cmd", "parts_list"}}), "sets").empty(); }));
     r = form(*B.core, "BUNDLE_LOAD", {{"id", bid}});
-    CHECK(ok(r) && yes(sub(r, "result"), "loaded") && str(sub(r, "result"), "frequencies") != "opened");
+    CHECK(ok(r) && yes(sub(r, "result"), "loaded") && str(sub(r, "result"), "frequencies") == "opened");
     CHECK(B.ops->book_get("STA-001") && B.ops->book_get("STA-260"));
     CHECK(B.ops->channels().get("P1") && B.ops->channels().get("P1")->tuner_hz == 0);  // labels only
 
@@ -598,7 +604,7 @@ static void rally(const fs::path& dir) {
         CHECK(ok(call(*A.core, {{"cmd", "book_put"}, {"world", "mars"}, {"name", n}, {"call", n}, {"note", "made up for the drill"}})));
     }
     CHECK(ok(form(*A.core, "BUNDLE_MAKE", {{"out", (stick / "region.pnb").string()}})));
-    r = call(*A.core, {{"cmd", "bundle_send"}, {"service", "mars"}, {"to", everyone}, {"file", (stick / "region.pnb").string()}});
+    r = call(*A.core, {{"cmd", "bundle_send"}, {"service", "mars"}, {"directory_only", "Y"}, {"to", everyone}, {"file", (stick / "region.pnb").string()}});
     CHECK(ok(r) && arr(r, "sent").size() == static_cast<size_t>(kMembers));
     std::cerr << "  rally: shared bundle of 260 entries, " << num(r, "parts") / kMembers << " parts each\n";
     // Part 2 lost for STA-06 to STA-17, part 3 for STA-13 to STA-20.

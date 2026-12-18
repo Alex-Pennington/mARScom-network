@@ -508,6 +508,7 @@ private:
     // An answer waiting to go out: a PNA1 ACK frame, or (raw set) CP's
     // "ack|ID" text for a plain station.
     struct Answer {
+        uint64_t machine_epoch = 0;
         Frame f;
         std::string raw;
         bool orderwire = false;
@@ -516,6 +517,9 @@ private:
     std::deque<Answer> acks_;
     bool sent_with_ack_waiting_ = false;
     std::optional<Frame> on_air_;      // what the modem is sending now
+    std::string answer_service_;
+    uint64_t answer_epoch_ = 0;
+    bool on_air_orderwire_ = false;
     bool on_air_plain_ = false;        // ... as bare text, no PNA1 frame
     std::string written_burst_;        // the send ended as this outbox file, not on the air yet
     bool emcon_ = false;
@@ -578,6 +582,7 @@ private:
     std::set<std::string> key_told_;      // bursts already logged as never to be asked of gale-key
     // An ACK or orderwire written to the outbox (not a message: memory only).
     struct AnswerBurst {
+        uint64_t machine_epoch = 0;
         std::string about;    // the message it answers ("" for an orderwire)
         std::string what;     // "ack to STA-B", "orderwire to STA-B"
         std::string dst, world, channel;  // world: the service

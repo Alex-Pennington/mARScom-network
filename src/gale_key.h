@@ -223,6 +223,7 @@ struct KeyItem {
     std::string payload_mode{};
     std::string transport{};
     std::string required_channel{};
+    uint64_t machine_epoch = 0;  // nonzero only for an automatic transport receipt
 };
 
 class SisControllerLink;
@@ -469,6 +470,7 @@ public:
     // part 3). Returns the modes turned off.
     std::vector<std::string> forget_service(const std::string& service);
         bool standing_on(const std::string& mode);
+        uint64_t machine_epoch(const std::string& service);
     std::vector<std::string> standing();
 
     // An automatic key under a standing grant (control automatic), run on this
@@ -641,6 +643,7 @@ private:
     std::mutex mu_;
     std::map<std::string, Held> held_;
     std::map<std::string, bool> standing_;
+    uint64_t machine_epoch_ = 0;
     std::map<std::string, std::string> standing_service_;  // mode -> the service it was granted for
     std::string last_, last_why_;
     RadioReport radio_;
