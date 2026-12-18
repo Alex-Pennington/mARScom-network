@@ -41,6 +41,41 @@ static std::string state_of(Core& c, const std::string& id) {
 
 int main() {
     fs::path dir = tmpdir();
+    // Reproduce an operator receipt racing with the instant modem's TX callback.
+    // Let the peer's ACK through first and release the completion explicitly.
+    {
+        struct Deferred : LoopbackModem {
+            std::function<void(bool, const std::string&)> finish;
+            std::atomic<bool> pending{false};
+            void start(Callbacks cb) override {
+                finish = cb.on_tx_done;
+                cb.on_tx_done = [this](bool ok, const std::string&) { pending = ok; };
+                LoopbackModem::start(std::move(cb));
+            }
+        };
+        auto ma = std::make_unique<Deferred>();
+        auto mb = std::make_unique<LoopbackModem>(0);
+        auto* gate = ma.get();
+        LoopbackModem::connect(*ma, *mb);
+        auto ca = on_mars_link(CoreConfig{"A", (dir / "early-a.db").string(), 3, 1, true});
+        auto cb = on_mars_link(CoreConfig{"B", (dir / "early-b.db").string(), 3, 1, true});
+        ca.instant_loopback = cb.instant_loopback = true;
+        Core a(ca, std::move(ma)), b(cb, std::move(mb));
+        a.set_services(test_services());
+        b.set_services(test_services());
+        a.start();
+        b.start();
+        std::string error;
+        auto id = a.submit("B", 'R', "EARLY ACK", &error, SendOpts::in("mars"));
+        CHECK(!id.empty());
+        CHECK(wait_for([&] { return gate->pending && state_of(a, id) == "acked"; }));
+        CHECK(a.get(id)->sends == 1);
+        gate->finish(true, "");
+        CHECK(state_of(a, id) == "acked" && a.get(id)->sends == 1);
+        a.stop();
+        b.stop();
+    }
+
 
     // Queue order: precedence first, then age; restart puts "sending" back.
     {

@@ -94,6 +94,12 @@ void Core::handle_rx(const std::string& bytes) {
             auto m = store_.get(f.id);
             if (m && m->direction == "out" && m->dst == f.src) {
                 if (m->state != "acked" && m->state != "delivered") {
+                    // On an instant pair the peer can reply before our TX callback.
+                    // Record the first completed send before exposing its ACK so
+                    // a subsequent operator receipt can match this message.
+                    if (cfg_.instant_loopback && on_air_ && on_air_->id == f.id &&
+                        m->state == "sending" && m->sends == 0)
+                        store_.mark_sent(f.id, 0);
                     store_.set_state(f.id, "acked");
                     log(f.id, "acked by " + f.src);
                 }
