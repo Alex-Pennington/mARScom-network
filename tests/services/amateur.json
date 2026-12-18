@@ -23,7 +23,7 @@
   "keying": {
     "station_id": null,
     "identity_file": "amateur/own_address.txt",
-    "call_pattern": "^(?:[A-Z]{1,2}|[A-Z][0-9]|[0-9][A-Z])[0-9][A-Z]{1,4}[0-9]?$",
+    "call_pattern": "^[A-Z0-9]{1,15}$",
     "listen_only_without_call": true
   },
   "priority": {"radio": 10, "operator": 60, "automatic": 20},
