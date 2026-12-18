@@ -1,0 +1,161 @@
+void Core::sis_in(const SisIndication& in) {
+    // As GreybeardModem::handle_listing gives a capture's burst: the decode,
+    // then its bytes. Its source is the live stream, not a capture's file, and
+    // its service is the socket's (never a dial). The indication names no
+    // channel, so it gives no label.
+    ModemDecode d;
+    d.bytes = in.data;
+    d.source = "SIS sis-" + in.service + ".sock SAP " + std::to_string(in.sap);
+    d.sha256 = sha256_hex(in.data);
+    d.service = in.service;
+    d.live = true;  // its reception report comes from the controller's status (GaleKey::set_sis_heard)
+    guarded("decode", [&] { decode_in(d); });
+    // A complete MELPe container is speech, not a stream of message frames.
+    if (melpe_clip_rate(d.bytes).empty())
+        guarded("receive", [&] { handle_rx(d.bytes); });
+}
+
+void Core::handle_rx(const std::string& bytes) {
+    raw_rx(bytes);
+    std::lock_guard<std::mutex> g(mu_);
+    // The air heard now restarts the gap; a late decode's bytes do not (kLateDecodeS).
+    bool late = false;
+    if (auto p = pending_late_.find(std::this_thread::get_id()); p != pending_late_.end()) {
+        late = p->second;
+        pending_late_.erase(p);
+    }
+    if (!bytes.empty() && !late) last_air_ = std::chrono::steady_clock::now();
+    // These bytes' service: their decode's (given on this thread), else the link's.
+    std::string svc = cfg_.rx_service;
+    if (auto p = pending_service_.find(std::this_thread::get_id()); p != pending_service_.end()) {
+        svc = p->second;
+        pending_service_.erase(p);
+    }
+    std::string sha;  // the decode's, for the rows these bytes make (reception)
+    if (auto p = pending_sha_.find(std::this_thread::get_id()); p != pending_sha_.end()) {
+        sha = p->second;
+        pending_sha_.erase(p);
+    }
+    // Bare text held from a capture of another service is taken as it stands
+    // first, in its own service, before these bytes join it.
+    if (!loose_.empty() && loose_service_ != svc) {
+        rx_service_ = loose_service_;
+        rx_sha_ = loose_sha_;
+        cut_loose(true);
+    }
+    rx_service_ = loose_service_ = svc;
+    rx_sha_ = loose_sha_ = sha;
+    // A whole decode begins a new burst. An earlier incremental transfer
+    // may have stopped mid-frame and must not consume any of this burst.
+    if (!sha.empty())
+        if (size_t n = parser_.cut_short())
+            log("DEC-" + sha.substr(0, 12), "new burst: discarded " + std::to_string(n) +
+                                                " incomplete bytes from the preceding transfer");
+    auto frames = parser_.feed(bytes);
+    // A decode's bytes (a sha256 came with them) are one whole burst: a frame
+    // still short at its end never gets the rest, so it is dropped here and
+    // the next decode starts clean. Bytes a link gives in pieces (no decode)
+    // keep the frame waiting for its next piece.
+    if (!sha.empty())
+        if (size_t n = parser_.cut_short())
+            log("DEC-" + sha.substr(0, 12), "the burst ended inside a PNA1 frame: its last " + std::to_string(n) +
+                                                " bytes dropped, not carried into the next decode");
+    for (const Frame& f : parser_.take_garbled()) {
+        // The header checked, the body didn't: keep what came, ack nothing,
+        // so the sender's ack timer sends it again.
+        if (!is_own_address(f.dst) && !is_broadcast(f.dst)) continue;
+        heard(f.src);
+        if (store_.exists(f.id)) continue;
+        const std::string gid = f.id + "-G" + std::to_string(now_utc());
+        store_in(gid, f.src, f.dst, f.prec, f.body, "garbled",
+                 "garbled copy of " + f.id + " from " + f.src + ": not acked, so it should come again; or ask for a repeat");
+        store_.frame_ack(gid, "none", "heard garbled: not acked, so it should come again", true);
+    }
+    loose_in(parser_.take_loose());
+    for (const Frame& f : frames) {
+        // Any frame from a station puts it on frequency: open nets check it in,
+        // and its unacked traffic goes again.
+        heard(f.src);
+        const bool to_all = is_broadcast(f.dst);
+        if (!to_all && !is_own_address(f.dst)) {
+            if (f.type == FrameType::Msg && !store_.exists(f.id)) {
+                store_in(f.id, f.src, f.dst, f.prec, f.body, "overheard",
+                         std::string("overheard ") + prec_name(f.prec) + " from " + f.src + " for " + f.dst);
+                store_.frame_ack(f.id, "none", "overheard: traffic for " + f.dst + " is acked by " + f.dst, true);
+            } else
+                log(f.id, "heard traffic for " + f.dst + ", not for us");
+            continue;
+        }
+        if (to_all && f.type == FrameType::Ack) {
+            log(f.id, "heard an ack to ALL from " + f.src + ", ignored");
+            continue;
+        }
+        if (f.type == FrameType::Ack) {
+            auto m = store_.get(f.id);
+            if (m && m->direction == "out" && m->dst == f.src) {
+                if (m->state != "acked" && m->state != "delivered") {
+                    store_.set_state(f.id, "acked");
+                    log(f.id, "acked by " + f.src);
+                }
+            } else {
+                log(f.id, "ack from " + f.src + " for a message we did not send");
+            }
+            continue;
+        }
+        if (store_.exists(f.id)) {
+            log(f.id, to_all ? "heard the broadcast from " + f.src + " again"
+                             : "duplicate from " + f.src + ", acking again");
+        } else {
+            Message m;
+            m.id = f.id;
+            m.direction = "in";
+            m.src = f.src;
+            m.dst = f.dst;
+            m.prec = f.prec;
+            m.body = f.body;
+            m.state = "received";
+            m.world = rx_service_;  // the service of the channel it was heard on
+            m.created_at = m.updated_at = now_utc();
+            store_.insert(m);
+            tie_reception(f.id);
+            log(f.id, std::string("received ") + prec_name(f.prec) + " from " + f.src +
+                          (to_all ? " to all stations" : ""));
+            read_codress(f.id, f.body);
+            note_file(f.id, f.body);
+            // Station keys that came over the air wait for the operator.
+            station::SealedHead sh;
+            if (f.body.find("PNA STATION CARD 1") != std::string::npos)
+                log(f.id, "a station card came in: load it with cards import " + f.id);
+            parts::Head ph;
+            std::string pk, ptag;
+            std::vector<int> pmissing;
+            if (parts::head(f.body, ph))
+                log(f.id, "part " + std::to_string(ph.n) + " of " + std::to_string(ph.of) + " of " +
+                              (ph.kind == "TAPE" ? "a sealed key tape" : "a startup bundle") + " (" + ph.tag + ") from " +
+                              f.src + " came in: parts_list shows what is still missing");
+            else if (parts::read_request(f.body, pk, ptag, pmissing))
+                log(f.id, f.src + " asks for " + std::to_string(pmissing.size()) + " missing part(s) of " + ptag +
+                              ": send them again with parts_resend " + f.id);
+            if (station::sealed_head(f.body, sh) && id_ && sh.to == id_->station)
+                log(f.id, "a sealed key tape for " + sh.net + " from " + sh.from + " came in: open it with keys open " + f.id);
+        }
+        // A QSL receipt in a frame: its body is the chat line (Transport).
+        receipt_in(f.id, f.body);
+        // Nobody acks a broadcast: every station on the net would answer at once.
+        if (cfg_.send_acks && !to_all) {
+            Answer a;
+            a.f.type = FrameType::Ack;
+            a.f.id = f.id;
+            a.world = rx_service_;
+            a.f.src = f.dst;  // the address it was sent to: this station's in that service
+            a.f.dst = f.src;
+            a.f.prec = f.prec;
+            acks_.push_back(a);
+            // Its fate is kept beside the log (docs/api.md, qsl `frame_ack`).
+            store_.frame_ack(f.id, "pending", "", true);
+        } else {
+            store_.frame_ack(f.id, "none", to_all ? "a broadcast: no station acks it" : "this station sends no ACKs",
+                             true);
+        }
+    }
+}
