@@ -41,6 +41,28 @@ static std::string state_of(Core& c, const std::string& id) {
 
 int main() {
     fs::path dir = tmpdir();
+    // A failed second reservation must not consume the first serial.
+    {
+        const auto db = (dir / "serials.db").string();
+        Core a(on_mars_link(CoreConfig{"A", db, 3, 1, true}), std::make_unique<LoopbackModem>(0));
+        sqlite3* fault = nullptr;
+        CHECK(sqlite3_open(db.c_str(), &fault) == SQLITE_OK);
+        CHECK(sqlite3_exec(fault, "CREATE TRIGGER fail_second BEFORE UPDATE ON meta "
+                                  "WHEN NEW.key='counter:acp127.station.RXCCCC' "
+                                  "BEGIN SELECT RAISE(ABORT, 'station unavailable'); END",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+        bool failed = false;
+        try { a.next_acp127_serials("QXA", "RXCCCC"); } catch (const std::exception&) { failed = true; }
+        CHECK(failed);
+        CHECK(sqlite3_exec(fault, "DROP TRIGGER fail_second", nullptr, nullptr, nullptr) == SQLITE_OK);
+        CHECK(a.next_acp127_serials("QXA", "RXCCCC") == std::make_pair(1, 1));
+        CHECK(a.next_acp127_serials("QXB", "RXCCCC") == std::make_pair(1, 2));
+        CHECK(sqlite3_exec(fault, "UPDATE meta SET value=999 WHERE key='counter:acp127.channel.QXA';"
+                                  "UPDATE meta SET value=9999 WHERE key='counter:acp127.station.RXCCCC'",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(fault);
+        CHECK(a.next_acp127_serials("QXA", "RXCCCC") == std::make_pair(1, 1));
+    }
     // A failing frame-ACK write must not expose an unacknowledgeable inbox
     // row. Retry can then insert the same id cleanly.
     {

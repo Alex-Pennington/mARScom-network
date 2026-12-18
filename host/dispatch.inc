@@ -316,10 +316,20 @@ void Core::handle_tx_done(bool ok, const std::string& err) {
         // Only our own frames and CP's chat form are answered on the air.
         const bool cp_chat = plain && f.body.compare(0, 5, "chat|") == 0;
         const bool awaits = !is_broadcast(f.dst) && cfg_.send_acks && (!plain || cp_chat);
-        store_.mark_sent(f.id, awaits && cfg_.ack_timeout_s > 0 ? now_utc() + cfg_.ack_timeout_s : 0);
-        if (is_broadcast(f.dst)) log(f.id, "sent to all stations, no ack expected");
-        else if (plain && !cp_chat) log(f.id, "sent as plain text; this link has no ack on the air");
-        else log(f.id, awaits ? "sent, waiting for ack" : "sent");
+        const auto deadline = awaits && cfg_.ack_timeout_s > 0 ? now_utc() + cfg_.ack_timeout_s : 0;
+        const std::string event = is_broadcast(f.dst) ? "sent to all stations, no ack expected"
+            : plain && !cp_chat ? "sent as plain text; this link has no ack on the air"
+            : awaits ? "sent, waiting for ack" : "sent";
+        if (cfg_.instant_loopback) {
+            store_.atomic([&] {
+                store_.mark_sent(f.id, deadline);
+                record_event(f.id, event);
+            });
+            if (log_fn_) log_fn_(f.id + ": " + event);
+        } else {
+            store_.mark_sent(f.id, deadline);
+            log(f.id, event);
+        }
         return;
     }
     auto m = store_.get(f.id);

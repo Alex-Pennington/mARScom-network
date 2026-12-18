@@ -3,6 +3,7 @@
 #pragma once
 
 #include <map>
+#include <utility>
 
 #include "ale_host.h"
 #include "cipher_slot.h"
@@ -219,6 +220,9 @@ public:
 
     // Next value of a named counter, 1..wrap (see Store::next_counter).
     int64_t next_counter(const std::string& key, int64_t wrap);
+
+    // Reserve both ACP127 serials under one lock and one durable commit.
+    std::pair<int, int> next_acp127_serials(const std::string& channel, const std::string& originator);
 
     const std::string& station() const override { return cfg_.station; }
     // The address a send of `service` goes out under (docs/api.md, Services,
