@@ -32,6 +32,7 @@
 #include <thread>
 
 namespace pna {
+namespace acp127 { struct Message; }
 
 namespace sv {
 struct Paths;
@@ -221,6 +222,8 @@ public:
     // Next value of a named counter, 1..wrap (see Store::next_counter).
     int64_t next_counter(const std::string& key, int64_t wrap);
 
+    std::string submit_acp127(const std::string& to, acp127::Message& msg, std::string& text,
+                              std::string* error, const SendOpts& options);
     // Reserve both ACP127 serials under one lock and one durable commit.
     std::pair<int, int> next_acp127_serials(const std::string& channel, const std::string& originator);
 
@@ -436,6 +439,9 @@ public:
     void tick();
 
 private:
+    std::pair<int, int> reserve_serials_locked(const std::string& channel, const std::string& originator);
+    std::string admit(const std::string& to, char prec, const std::string& body, std::string* error,
+                      const SendOpts& options, const std::function<std::string()>& render);
     void loop();
     void wake_loopback_locked();  // caller holds mu_
     void handle_rx(const std::string& bytes);

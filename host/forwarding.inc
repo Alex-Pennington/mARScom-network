@@ -352,7 +352,11 @@ void Engine::pump() {
     // New messages since the last look, by the event log.
     std::vector<std::pair<int64_t, std::string>> ev;
     {
-        Stmt s(db_, "SELECT rowid, COALESCE(msg_id, '') FROM events WHERE rowid > ? ORDER BY rowid LIMIT 500");
+        // Advance across every event, but only claim inbound messages.
+        // Marking outbound IDs seen used to force a durable write per send.
+        Stmt s(db_, "SELECT e.rowid, COALESCE(m.id, '') FROM events e "
+                    "LEFT JOIN messages m ON m.id = e.msg_id AND m.direction = 'in' "
+                    "WHERE e.rowid > ? ORDER BY e.rowid LIMIT 500");
         s.bind(1, after);
         while (s.step()) ev.push_back({s.i64(0), s.text(1)});
     }

@@ -71,6 +71,11 @@ std::string Core::payload_mode_refusal(const std::string& service, const std::st
 
 std::string Core::submit(const std::string& to, char prec, const std::string& body, std::string* error,
                          const SendOpts& o) {
+    return admit(to, prec, body, error, o, {});
+}
+
+std::string Core::admit(const std::string& to, char prec, const std::string& body, std::string* error,
+                        const SendOpts& o, const std::function<std::string()>& render) {
     auto fail = [&](const std::string& e) {
         if (error) *error = e;
         return std::string();
@@ -129,14 +134,25 @@ std::string Core::submit(const std::string& to, char prec, const std::string& bo
     m.created_at = m.updated_at = now_utc();
     const auto event = without_dial_tags(std::string(held ? "held " : "queued ") + prec_name(prec) +
         " for " + to + " (" + m.world + (m.channel.empty() ? std::string() : ", channel " + m.channel) + ")");
+    struct InvalidRender {};
     auto insert = [&] {
+        // The final serial can have more digits than the validation placeholder.
+        if (render) {
+            m.body = render();
+            if (m.body.empty() || m.body.size() > kMaxBody) throw InvalidRender{};
+        }
         m.id = cfg_.station + "-" + std::to_string(store_.next_seq());
         store_.insert(m);
         record_event(m.id, event);
     };
     // One durable admission before scheduler wakeup or external notification.
-    if (cfg_.instant_loopback) store_.atomic(insert);
-    else insert();
+    try {
+        if (cfg_.instant_loopback) store_.atomic(insert);
+        else insert();
+    } catch (const InvalidRender&) {
+        if (m.body.empty()) return {};
+        return fail("message is longer than " + std::to_string(kMaxBody) + " bytes");
+    }
     if (!held) wake_loopback_locked();
     if (log_fn_) log_fn_(m.id + ": " + event);
     return m.id;

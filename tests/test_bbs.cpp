@@ -13,6 +13,7 @@
 #include "../src/keys.h"
 #include "../src/loopback_modem.h"
 #include "check.h"
+#include <sqlite3.h>
 #include "services_fixture.h"
 
 #include <algorithm>
@@ -532,6 +533,20 @@ int main() {
         auto cl = a.clear(out_to(a, "EAB")[3].id);
         CHECK(cl && cl->first.find("EAST IN OUR CIPHER") != std::string::npos && cl->second == today);
     }
+
+    // The scan advances past outbound events without writing seen markers
+    // for them. Inbound claims remain persistent for duplicate suppression.
+    bbs_a.pump();
+    sqlite3* db = nullptr;
+    CHECK(sqlite3_open((dir / "a.db").string().c_str(), &db) == SQLITE_OK);
+    sqlite3_stmt* counts = nullptr;
+    CHECK(sqlite3_prepare_v2(db, "SELECT sum(direction='in'), sum(direction='out') "
+                                 "FROM bbs_seen JOIN messages ON id=msg_id",
+                             -1, &counts, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_step(counts) == SQLITE_ROW);
+    CHECK(sqlite3_column_int(counts, 0) > 0 && sqlite3_column_int(counts, 1) == 0);
+    sqlite3_finalize(counts);
+    sqlite3_close(db);
 
     // Settings survive a restart of the engine.
     bbs::stop(a);
