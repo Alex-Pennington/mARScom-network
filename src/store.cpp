@@ -5,6 +5,7 @@
 #include <sqlite3.h>
 
 #include <chrono>
+#include <mutex>
 #include <ctime>
 #include <stdexcept>
 
@@ -50,6 +51,27 @@ Message row(Stmt& s) {
 }
 
 }  // namespace
+
+// Reuse compiled SQL only. Each poll reads the current database, and
+// releases all cursors before returning so it cannot pin the WAL.
+struct Store::CountQueries {
+    std::mutex mu;
+    Stmt states, receipts, unacked;
+    explicit CountQueries(sqlite3* db)
+        : states(db, "SELECT state, COUNT(*) FROM messages GROUP BY state"),
+          receipts(db, "SELECT COUNT(DISTINCT r.receipt_msg_id) FROM messages m JOIN out_receipts r"
+                       " ON r.out_id = m.id WHERE m.direction = 'out'"),
+          unacked(db, "SELECT COUNT(*) FROM messages m WHERE m.direction = 'out' AND m.state = 'unacked'"
+                      " AND NOT EXISTS (SELECT 1 FROM out_receipts r WHERE r.out_id = m.id)") {}
+    struct Read {
+        CountQueries& q;
+        ~Read() {
+            q.states.reset();
+            q.receipts.reset();
+            q.unacked.reset();
+        }
+    };
+};
 
 Store::Store(const std::string& path, bool durable) {
     if (sqlite3_open(path.c_str(), &db_) != SQLITE_OK) {
@@ -201,9 +223,18 @@ Store::Store(const std::string& path, bool durable) {
          " by TEXT NOT NULL, at INTEGER NOT NULL)");
     exec("CREATE INDEX IF NOT EXISTS out_receipts_rx ON out_receipts(receipt_msg_id)");
     exec("CREATE INDEX IF NOT EXISTS messages_queue ON messages(direction, state, prec, created_at)");
+    try {
+        counts_ = std::make_unique<CountQueries>(db_);
+    } catch (...) {
+        sqlite3_close(db_);
+        throw;
+    }
 }
 
-Store::~Store() { sqlite3_close(db_); }
+Store::~Store() {
+    counts_.reset();
+    sqlite3_close(db_);
+}
 
 void Store::exec(const char* sql) {
     char* err = nullptr;
@@ -381,7 +412,9 @@ int Store::requeue_interrupted() {
 
 QueueCounts Store::counts() {
     QueueCounts c;
-    Stmt s(db_, "SELECT state, COUNT(*) FROM messages GROUP BY state");
+    std::lock_guard<std::mutex> lock(counts_->mu);
+    CountQueries::Read read{*counts_};
+    auto& s = counts_->states;
     while (s.step()) {
         std::string st = s.text(0);
         int n = static_cast<int>(s.i64(1));
@@ -400,11 +433,9 @@ QueueCounts Store::counts() {
         else if (st == "unverified") c.unverified = n;
         else if (st == "written") c.written = n;
     }
-    Stmt r(db_, "SELECT COUNT(DISTINCT r.receipt_msg_id) FROM messages m JOIN out_receipts r ON r.out_id = m.id WHERE m.direction = 'out'");
+    auto& r = counts_->receipts;
     if (r.step()) c.receipted = static_cast<int>(r.i64(0));
-    Stmt u(db_,
-           "SELECT COUNT(*) FROM messages m WHERE m.direction = 'out' AND m.state = 'unacked'"
-           " AND NOT EXISTS (SELECT 1 FROM out_receipts r WHERE r.out_id = m.id)");
+    auto& u = counts_->unacked;
     if (u.step()) c.unacked_not_receipted = static_cast<int>(u.i64(0));
     return c;
 }

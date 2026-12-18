@@ -50,6 +50,8 @@ int main(int argc, char** argv) {
     auto db = std::string(dir) + "/queue.db";
     {
         Store q(db);
+        Store observer(db);
+        CHECK(observer.counts().queued == q.counts().queued);
         Message row;
         row.direction = "out";
         row.state = "queued";
@@ -61,20 +63,29 @@ int main(int argc, char** argv) {
         q.insert(row);
         CHECK(q.next_to_send(100).value().id == "flash");
         q.mark_sending("flash");
+        CHECK(observer.counts().sending == 1);
+        CHECK(q.counts().sending == 1);
         q.schedule_retry("flash", 130, "busy");
         CHECK(q.next_to_send(129).value().id == "routine");
         CHECK(q.next_to_send(130).value().id == "flash");
         q.set_state("routine", "held");
         CHECK(!q.next_to_send(129));
         q.mark_sending("flash");
+        CHECK(observer.counts().sending == 1);
+        CHECK(q.counts().sending == 1);
     }
     {
         Store q(db);
+        Store observer(db);
+        CHECK(observer.counts().queued == q.counts().queued);
         CHECK(q.requeue_interrupted() == 1);
         CHECK(q.requeue_interrupted() == 0);
         CHECK(q.get("flash").value().attempts == 2);
         CHECK(q.get("routine").value().state == "held");
         q.mark_sent("flash", 150);
+        CHECK(observer.counts().sent == 1);
+        CHECK(observer.counts().held == 1);
+        CHECK(q.counts().sent == 1);
         CHECK(!q.next_to_send(151));
         CHECK(q.get("flash").value().state == "sent");
     }

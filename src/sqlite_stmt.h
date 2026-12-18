@@ -31,6 +31,8 @@ public:
         sqlite3_bind_int64(s_, i, v);
         return *this;
     }
+    // End a read cursor even when its consumer stopped at the first row.
+    void reset() noexcept { sqlite3_reset(s_); }
     bool step() {
         int rc = sqlite3_step(s_);
         if (rc == SQLITE_ROW) return true;

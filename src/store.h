@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -273,6 +274,8 @@ private:
     void requeue_impl(const std::string& id, bool keep_sends, bool automatic);
     void exec(const char* sql);
     sqlite3* db_ = nullptr;
+    struct CountQueries;
+    std::unique_ptr<CountQueries> counts_;
 };
 
 int64_t now_utc();
