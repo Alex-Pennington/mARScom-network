@@ -87,7 +87,7 @@ static void sql(const std::string& db, const std::string& q) {
     sqlite3_close(h);
 }
 
-static std::string acp127(const std::string& to, const std::string& de, const std::string& serial,
+static std::string acp127_fixture(const std::string& to, const std::string& de, const std::string& serial,
                           const std::string& text) {
     return "VZCZC\r\nRR " + to + " DE " + de + " #" + serial + " 3331200\r\nR 291200Z NOV 2099\r\nFM " + de + "\r\nTO " +
            to + "\r\nBT\r\nUNCLAS\r\n" + text + "\r\nBT\r\nNNNN\r\n";
@@ -147,7 +147,7 @@ static void repeated_copies(const fs::path& dir, const std::string& service) {
     for (const std::string serial : {"0041", "0042", "0043"}) {
         const bool later_sent = serial != "0041";
         const bool collision = serial == "0043";
-        const std::string body = acp127("TEST-RXB", "TEST-RXA", serial, "REPEATED COPY");
+        const std::string body = acp127_fixture("TEST-RXB", "TEST-RXA", serial, "REPEATED COPY");
         const auto first = a.submit("TEST-RXB", 'R', body, &error, SendOpts::in(service));
         auto state = [&](const std::string& id) {
             auto row = a.get(id);
@@ -163,7 +163,7 @@ static void repeated_copies(const fs::path& dir, const std::string& service) {
         a.set_emcon(!later_sent);
         std::string second;
         if (collision) {
-            const auto other = acp127("TEST-RXB", "TEST-RXA", serial, "INDEPENDENT MESSAGE");
+            const auto other = acp127_fixture("TEST-RXB", "TEST-RXA", serial, "INDEPENDENT MESSAGE");
             second = a.submit("TEST-RXB", 'R', other, &error, SendOpts::in(service));
         } else {
             second = str(call(a, {{"cmd", "retransmit"}, {"id", first}, {"to", "TEST-RXB"}, {"confirm", "Y"}}),
@@ -200,7 +200,7 @@ static void repeated_copies(const fs::path& dir, const std::string& service) {
         // Hold the air so the receipt and machine ACK are both ready at arbitration.
         receive_wire->hold(true);
         CHECK(a.set_link_format(b.station(), "pna1", &error));
-        const auto sent = a.submit(b.station(), 'R', acp127(b.station(), a.station(), "0044", "QUEUE ORDER"),
+        const auto sent = a.submit(b.station(), 'R', acp127_fixture(b.station(), a.station(), "0044", "QUEUE ORDER"),
                                    &error, SendOpts::in(service));
         CHECK(!sent.empty());
         CHECK(wait_for([&] { return b.status().acks_waiting == 1; }));
@@ -251,7 +251,7 @@ static void service_mismatch(const fs::path& dir) {
     b.start();
     std::string error;
     CHECK(a.set_link_format("TEST-RXB", "plain", &error) && b.set_link_format("TEST-RXA", "plain", &error));
-    const auto sent = a.submit("TEST-RXB", 'R', acp127("TEST-RXB", "TEST-RXA", "0051", "SERVICE MISMATCH"), &error,
+    const auto sent = a.submit("TEST-RXB", 'R', acp127_fixture("TEST-RXB", "TEST-RXA", "0051", "SERVICE MISMATCH"), &error,
                                SendOpts::in("mars"));
     CHECK(!sent.empty());
     CHECK(wait_for([&] { auto m = a.get(sent); return m && m->state == "sent"; }, 3000));
@@ -362,7 +362,7 @@ int main() {
     };
 
     // ---- framed (PNA1): A's message, B's K, the receipt back in a frame ----
-    const std::string f1 = a->submit("TEST-RXB", 'R', acp127("TEST-RXB", "TEST-RXA", "0011", "FRAMED FOR A RECEIPT"), &e,
+    const std::string f1 = a->submit("TEST-RXB", 'R', acp127_fixture("TEST-RXB", "TEST-RXA", "0011", "FRAMED FOR A RECEIPT"), &e,
                                      SendOpts::in("amateur"));
     CHECK(!f1.empty());
     if (f1.empty()) std::cerr << "  submit: " << e << "\n";
@@ -420,7 +420,7 @@ int main() {
     CHECK(receipt_id_of(msg(*a, f1)) == rf1 && str(msg(*a, again), "receipt_for").empty());
 
     // ---- a third station's receipt is not taken, whatever it names ----
-    const std::string f3 = a->submit("TEST-RXB", 'R', acp127("TEST-RXB", "TEST-RXA", "0013", "NOT FOR C TO RECEIPT"), &e,
+    const std::string f3 = a->submit("TEST-RXB", 'R', acp127_fixture("TEST-RXB", "TEST-RXA", "0013", "NOT FOR C TO RECEIPT"), &e,
                                      SendOpts::in("amateur"));
     CHECK(wait_for([&] { auto m = b.get(f3); return m && m->state == "received"; }));
     for (const char* by : {"TEST-RXC", "TEST-RXB"}) {
@@ -442,7 +442,7 @@ int main() {
     // receipt association and retain the address that actually sent it.
     for (const std::string serial : {"0016", "0017"}) {
         const auto& local = a->station();
-        const auto id = a->submit(peer.call, 'R', acp127(peer.call, local, serial, "BOOK ADDRESS"), &e,
+        const auto id = a->submit(peer.call, 'R', acp127_fixture(peer.call, local, serial, "BOOK ADDRESS"), &e,
                                   SendOpts::in(peer.world));
         CHECK(!id.empty());
         CHECK(wait_for([&] { auto m = b.get(id); return m && m->state == "received"; }));
@@ -485,7 +485,7 @@ int main() {
         CHECK(wait_for([&] { return rows("BACK TO BACK ONE") >= 1 && rows("BACK TO BACK TWO") >= 1; }, 4000));
         CHECK(rows("BACK TO BACK ONE") >= 1 && rows("BACK TO BACK TWO") >= 1);  // never one row holding both
     }
-    const std::string p1 = a->submit("TEST-RXB", 'R', acp127("TEST-RXB", "TEST-RXA", "0012", "PLAIN FOR A RECEIPT"), &e,
+    const std::string p1 = a->submit("TEST-RXB", 'R', acp127_fixture("TEST-RXB", "TEST-RXA", "0012", "PLAIN FOR A RECEIPT"), &e,
                                      SendOpts::in("amateur"));
     CHECK(!p1.empty());
     std::string p1_at_b;
@@ -524,7 +524,7 @@ int main() {
     CHECK(!flag(msg(*a, f3), "receipted"));
 
     // ---- a resend the ack timer queued when the receipt comes: back to sent ----
-    const std::string f4 = a->submit("TEST-RXB", 'R', acp127("TEST-RXB", "TEST-RXA", "0014", "RESEND WAITING"), &e,
+    const std::string f4 = a->submit("TEST-RXB", 'R', acp127_fixture("TEST-RXB", "TEST-RXA", "0014", "RESEND WAITING"), &e,
                                      SendOpts::in("amateur"));
     CHECK(wait_for([&] { auto m = b.get(f4); return m && m->state == "received"; }));
     CHECK(wait_for([&] { auto m = a->get(f4); return m && m->state == "sent" && m->sends >= 1; }));

@@ -89,7 +89,7 @@ static void dump(const char* who, Core& c) {
     for (auto& ev : c.events(0, 100000)) std::cerr << "  " << who << " " << ev.msg_id << ": " << ev.text << "\n";
 }
 
-static std::string acp127(const std::string& to, const std::string& de, const std::string& serial,
+static std::string acp127_fixture(const std::string& to, const std::string& de, const std::string& serial,
                           const std::string& text) {
     return "VZCZC\r\nRR " + to + " DE " + de + " #" + serial + " 3331200\r\nR 291200Z NOV 2099\r\nFM " + de + "\r\nTO " +
            to + "\r\nBT\r\nUNCLAS\r\n" + text + "\r\nBT\r\nNNNN\r\n";
@@ -185,7 +185,7 @@ static std::pair<std::string, std::string> send_in(Core& from, Core& to, const s
                                                    const std::string& from_addr, const std::string& to_addr,
                                                    const std::string& serial, const std::string& text) {
     std::string e;
-    const std::string id = from.submit(to_addr, 'R', acp127(to_addr, from_addr, serial, text), &e, SendOpts::in(svc));
+    const std::string id = from.submit(to_addr, 'R', acp127_fixture(to_addr, from_addr, serial, text), &e, SendOpts::in(svc));
     CHECK(!id.empty());
     if (id.empty()) std::cerr << "  submit " << text << ": " << e << "\n";
     CHECK(from.get(id) && from.get(id)->src == from_addr);
