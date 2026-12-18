@@ -274,6 +274,8 @@ private:
     void requeue_impl(const std::string& id, bool keep_sends, bool automatic);
     void exec(const char* sql);
     sqlite3* db_ = nullptr;
+    struct SerialQuery;
+    std::unique_ptr<SerialQuery> serials_;
     struct CountQueries;
     std::unique_ptr<CountQueries> counts_;
 };

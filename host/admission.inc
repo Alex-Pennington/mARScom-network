@@ -43,7 +43,7 @@ void Core::stop() {
     if (cfg_.instant_loopback) {
         std::lock_guard<std::mutex> g(mu_);
         dispatch_cv_.notify_one();
-        received_cv_.notify_all();
+        for (auto& item : arrivals_) item.second->ready.notify_all();
     }
     if (thread_.joinable()) thread_.join();
     modem_->stop();
@@ -114,7 +114,6 @@ std::string Core::admit(const std::string& to, char prec, const std::string& bod
     const std::string source = service_address(rt.service, &why_no_address);
     if (source.empty()) return fail("refused: " + why_no_address);
 
-    std::lock_guard<std::mutex> g(mu_);
     Message m;
     m.world = rt.service;
     m.channel = o.channel;
@@ -127,14 +126,15 @@ std::string Core::admit(const std::string& to, char prec, const std::string& bod
     m.prec = prec;
     m.body = body;
     m.state = held ? "held" : "queued";
+    const auto event = without_dial_tags(std::string(held ? "held " : "queued ") + prec_name(prec) +
+        " for " + to + " (" + m.world + (m.channel.empty() ? std::string() : ", channel " + m.channel) + ")");
+    std::lock_guard<std::mutex> g(mu_);
     if (!o.resend_of.empty()) {
         auto original = store_.get(o.resend_of);
         if (original && original->direction == "out" && original->world == m.world && original->body == m.body)
             m.resend_of = original->resend_of.empty() ? original->id : original->resend_of;
     }
     m.created_at = m.updated_at = now_utc();
-    const auto event = without_dial_tags(std::string(held ? "held " : "queued ") + prec_name(prec) +
-        " for " + to + " (" + m.world + (m.channel.empty() ? std::string() : ", channel " + m.channel) + ")");
     struct InvalidRender {};
     auto insert = [&] {
         // The final serial can have more digits than the validation placeholder.

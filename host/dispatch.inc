@@ -50,16 +50,22 @@ std::optional<MessageView> Core::message_view(const std::string& id) {
     std::unique_lock<std::mutex> lock(mu_);
     auto m = store_.get(id);
     if (!m && cfg_.instant_loopback && running_) {
-        // Give an in-flight delivery one poll interval. Release mu_ while
-        // waiting and do not restart the deadline for unrelated arrivals.
-        auto generation = received_generation_;
-        received_cv_.wait_for(lock, std::chrono::milliseconds(2), [&] {
-            if (!running_) return true;
-            if (generation == received_generation_) return false;
-            generation = received_generation_;
-            m = store_.get(id);
-            return m.has_value();
-        });
+        // Registration and commit are serialized by mu_. Unrelated deliveries
+        // neither wake us nor cause another database lookup.
+        auto it = arrivals_.find(id);
+        if (it == arrivals_.end()) it = arrivals_.emplace(id, std::make_shared<Arrival>()).first;
+        auto arrival = it->second;
+        ++arrival->readers;
+        try {
+            arrival->ready.wait_for(lock, std::chrono::milliseconds(2), [&] {
+                return arrival->committed || !running_;
+            });
+        } catch (...) {
+            if (!--arrival->readers) arrivals_.erase(it);
+            throw;
+        }
+        if (!--arrival->readers) arrivals_.erase(it);
+        if (arrival->committed) m = store_.get(id);
     }
     if (!m) return std::nullopt;
     auto receipt = m->direction == "out" ? store_.out_receipt(id) : store_.receipt_for(id);

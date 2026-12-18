@@ -544,8 +544,13 @@ private:
     std::string loose_;                                   // bare text not yet cut into messages
     std::chrono::steady_clock::time_point last_loose_{};
     std::condition_variable dispatch_cv_;
-    std::condition_variable received_cv_;
-    uint64_t received_generation_ = 0;
+    struct Arrival {
+        std::condition_variable ready;
+        bool committed = false;
+        unsigned readers = 0;
+    };
+    // Protected by mu_. Only IDs with active readers have entries.
+    std::map<std::string, std::shared_ptr<Arrival>> arrivals_;
     bool dispatch_pending_ = false;  // protected by mu_
     std::thread thread_;
     std::atomic<bool> running_{false};

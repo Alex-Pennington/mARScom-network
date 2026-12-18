@@ -4,6 +4,7 @@
 #include "store.h"
 #include "s5066.h"
 #include <filesystem>
+#include <sqlite3.h>
 #include <unistd.h>
 
 using namespace pna;
@@ -50,8 +51,37 @@ int main(int argc, char** argv) {
     auto db = std::string(dir) + "/queue.db";
     {
         Store q(db);
+        // Inbox storage must exist before any get request, and a second
+        // connection must open an initialized database under a writer.
+        sqlite3* writer = nullptr;
+        CHECK(sqlite3_open(db.c_str(), &writer) == SQLITE_OK);
+        CHECK(sqlite3_exec(writer, "BEGIN IMMEDIATE;"
+                    "INSERT INTO inbox_flags(msg_id,tag) VALUES('legacy','keep');"
+                    "SELECT * FROM inbox_purge;"
+                    "SELECT msg_id FROM inbox_receipts INDEXED BY inbox_receipts_msg;",
+                    nullptr, nullptr, nullptr) == SQLITE_OK);
         Store observer(db);
+        CHECK(sqlite3_exec(writer, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(writer);
         CHECK(observer.counts().queued == q.counts().queued);
+        CHECK(q.next_seq() == 1);
+        CHECK(q.next_counter("channel", 2) == 1);
+        CHECK(observer.next_counter("channel", 2) == 2);
+        CHECK(q.next_counter("channel", 2) == 1);
+        CHECK(q.next_seq() == 2);  // the previous wrap must not leak
+        bool aborted = false;
+        try {
+            q.atomic([&] {
+                CHECK(q.next_counter("channel", 2) == 2);
+                CHECK(q.next_seq() == 3);
+                throw 42;
+            });
+        } catch (int code) { aborted = code == 42; }
+        CHECK(aborted);
+        CHECK(observer.next_counter("channel", 2) == 2);
+        CHECK(observer.next_seq() == 3);
+        q.put_part_ask({"req",1,"B","kind","tag","flagged","",1,0});
+        CHECK(q.part_asks("flagged").size() == 1);
         Message row;
         row.direction = "out";
         row.state = "queued";
@@ -78,6 +108,10 @@ int main(int argc, char** argv) {
         Store q(db);
         Store observer(db);
         CHECK(observer.counts().queued == q.counts().queued);
+        CHECK(q.next_seq() == 4);
+        CHECK(q.part_asks("flagged").empty());
+        CHECK(q.part_asks("waiting").size() == 1);
+        CHECK(q.next_counter("channel", 2) == 1);
         CHECK(q.requeue_interrupted() == 1);
         CHECK(q.requeue_interrupted() == 0);
         CHECK(q.get("flash").value().attempts == 2);

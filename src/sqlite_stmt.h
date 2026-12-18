@@ -32,6 +32,7 @@ public:
         return *this;
     }
     // End a read cursor even when its consumer stopped at the first row.
+    void clear_bindings() noexcept { sqlite3_clear_bindings(s_); }
     void reset() noexcept { sqlite3_reset(s_); }
     bool step() {
         int rc = sqlite3_step(s_);

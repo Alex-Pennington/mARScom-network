@@ -73,6 +73,29 @@ struct Store::CountQueries {
     };
 };
 
+// RETURNING keeps allocation and retrieval in one statement, even across
+// connections. Finish the statement before replying so commit errors propagate.
+struct Store::SerialQuery {
+    std::mutex mu;
+    Stmt write;
+    explicit SerialQuery(sqlite3* db)
+        : write(db, "INSERT INTO meta(key,value) VALUES(?,1) ON CONFLICT(key) DO UPDATE SET "
+                    "value=CASE WHEN ? IS NOT NULL AND value>=? THEN 1 ELSE value+1 END RETURNING value") {}
+    int64_t next(const std::string& key, std::optional<int64_t> wrap) {
+        std::lock_guard<std::mutex> lock(mu);
+        struct Reset {
+            Stmt& stmt;
+            ~Reset() { stmt.reset(); stmt.clear_bindings(); }
+        } reset{write};
+        write.bind(1,key);
+        if (wrap) write.bind(2,*wrap).bind(3,*wrap);
+        if (!write.step()) throw std::runtime_error("missing counter");
+        auto value = write.i64(0);
+        if (write.step()) throw std::runtime_error("multiple counters");
+        return value;
+    }
+};
+
 Store::Store(const std::string& path, bool durable) {
     if (sqlite3_open(path.c_str(), &db_) != SQLITE_OK) {
         std::string err = db_ ? sqlite3_errmsg(db_) : "out of memory";
@@ -206,7 +229,13 @@ Store::Store(const std::string& path, bool durable) {
          " sent_id TEXT NOT NULL DEFAULT '', asked INTEGER NOT NULL, at INTEGER NOT NULL DEFAULT 0,"
          " PRIMARY KEY(request_id, part))");
     // Return previously flagged repeats to the operator's normal resend queue.
-    exec("UPDATE part_asks SET state = 'waiting' WHERE state = 'flagged'");
+    // Avoid taking the WAL writer lock for an empty recovery update.
+    bool pending_recovery = false;
+    {
+        Stmt flagged(db_, "SELECT 1 FROM part_asks WHERE state = 'flagged' LIMIT 1");
+        pending_recovery = flagged.step();
+    }
+    if (pending_recovery) exec("UPDATE part_asks SET state = 'waiting' WHERE state = 'flagged'");
     exec("CREATE TABLE IF NOT EXISTS keyed (burst TEXT PRIMARY KEY, msg_id TEXT NOT NULL, service TEXT NOT NULL,"
          " at INTEGER NOT NULL)");
     // What became of each received frame's automatic ACK (Data link): one row
@@ -224,14 +253,38 @@ Store::Store(const std::string& path, bool durable) {
     exec("CREATE INDEX IF NOT EXISTS out_receipts_rx ON out_receipts(receipt_msg_id)");
     exec("CREATE INDEX IF NOT EXISTS messages_queue ON messages(direction, state, prec, created_at)");
     try {
+        // Schema belongs to the database lifetime, never to a polling connection.
+        bool installed = false;
+        {
+            Stmt check(db_, "SELECT count(*) FROM sqlite_master WHERE "
+                            "(type='table' AND name IN ('inbox_flags','inbox_purge','inbox_receipts'))"
+                            " OR (type='index' AND name='inbox_receipts_msg' AND tbl_name='inbox_receipts')");
+            installed = check.step() && check.i64(0) == 4;
+        }
+        if (!installed) atomic([&] {
+            exec("CREATE TABLE IF NOT EXISTS inbox_flags (msg_id TEXT PRIMARY KEY, read_at INTEGER NOT NULL DEFAULT 0,"
+                 " done TEXT NOT NULL DEFAULT '', done_at INTEGER NOT NULL DEFAULT 0, qsl_at INTEGER NOT NULL DEFAULT 0,"
+                 " tag TEXT NOT NULL DEFAULT '', corrected BLOB, corrected_at INTEGER NOT NULL DEFAULT 0)");
+            exec("CREATE TABLE IF NOT EXISTS inbox_purge (at INTEGER NOT NULL, count INTEGER NOT NULL)");
+            // Each receipt qsl queued, with the received message it is for (Transport):
+            // "already sent" is read from here and the receipt's own state, so it
+            // holds across a restart (docs/api.md, qsl).
+            exec("CREATE TABLE IF NOT EXISTS inbox_receipts (out_id TEXT PRIMARY KEY, msg_id TEXT NOT NULL,"
+                 " at INTEGER NOT NULL)");
+            exec("CREATE INDEX IF NOT EXISTS inbox_receipts_msg ON inbox_receipts(msg_id)");
+        });
         counts_ = std::make_unique<CountQueries>(db_);
+        if (sqlite3_libversion_number() >= 3035000)
+            serials_ = std::make_unique<SerialQuery>(db_);
     } catch (...) {
+        counts_.reset();
         sqlite3_close(db_);
         throw;
     }
 }
 
 Store::~Store() {
+    serials_.reset();
     counts_.reset();
     sqlite3_close(db_);
 }
@@ -246,6 +299,7 @@ void Store::exec(const char* sql) {
 }
 
 int64_t Store::next_seq() {
+    if (serials_) return serials_->next("seq", std::nullopt);
     exec("INSERT OR IGNORE INTO meta(key, value) VALUES('seq', 0)");
     exec("UPDATE meta SET value = value + 1 WHERE key = 'seq'");
     Stmt s(db_, "SELECT value FROM meta WHERE key = 'seq'");
@@ -255,6 +309,7 @@ int64_t Store::next_seq() {
 
 int64_t Store::next_counter(const std::string& key, int64_t wrap) {
     std::string k = "counter:" + key;
+    if (serials_) return serials_->next(k, wrap);
     Stmt(db_, "INSERT OR IGNORE INTO meta(key, value) VALUES(?, 0)").bind(1, k).step();
     Stmt(db_, "UPDATE meta SET value = CASE WHEN value >= ? THEN 1 ELSE value + 1 END WHERE key = ?")
         .bind(1, wrap)

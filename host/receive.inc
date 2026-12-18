@@ -17,6 +17,14 @@ void Core::sis_in(const SisIndication& in) {
 
 void Core::handle_rx(const std::string& bytes) {
     raw_rx(bytes);
+    // Destroyed after the lock guard, including on a later callback failure.
+    // Keep each condition alive if a reader times out during the handoff.
+    struct Notify {
+        std::vector<std::shared_ptr<Arrival>> pending;
+        ~Notify() {
+            for (auto& a : pending) a->ready.notify_all();
+        }
+    } notify;
     std::lock_guard<std::mutex> g(mu_);
     // The air heard now restarts the gap; a late decode's bytes do not (kLateDecodeS).
     bool late = false;
@@ -150,8 +158,10 @@ void Core::handle_rx(const std::string& bytes) {
             // Never queue an ACK or invoke application callbacks before commit.
             if (new_batch) {
                 store_.atomic(insert);
-                ++received_generation_;
-                received_cv_.notify_all();
+                if (auto it = arrivals_.find(f.id); it != arrivals_.end()) {
+                    it->second->committed = true;
+                    notify.pending.push_back(it->second);
+                }
             } else insert();
             if (log_fn_) log_fn_(f.id + ": " + event);
             read_codress(f.id, f.body);
