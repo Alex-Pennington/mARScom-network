@@ -13,6 +13,7 @@
 struct sqlite3;
 
 namespace pna {
+class Stmt;
 
 // Outgoing states: queued -> sending -> sent -> acked. Off that path:
 // failed (the modem would not send it), unacked (no ack after every try),
@@ -274,6 +275,7 @@ private:
     void requeue_impl(const std::string& id, bool keep_sends, bool automatic);
     void exec(const char* sql);
     sqlite3* db_ = nullptr;
+    std::unique_ptr<Stmt> all_asks_, filtered_asks_;
     struct SerialQuery;
     std::unique_ptr<SerialQuery> serials_;
     struct CountQueries;

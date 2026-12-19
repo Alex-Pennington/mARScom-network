@@ -180,7 +180,8 @@ std::vector<Net> Ops::net_list(int limit) {
 
 std::string Ops::current_net() {
     std::lock_guard<std::recursive_mutex> g(mu_);
-    Stmt s(db_, "SELECT id FROM nets WHERE closed_at = 0 LIMIT 2");
+    ReadCursor cursor(net_read_, db_, "SELECT id FROM nets WHERE closed_at = 0 LIMIT 2");
+    Stmt& s = cursor.get();
     std::vector<std::string> ids;
     while (s.step()) ids.push_back(s.text(0));
     return ids.size() == 1 ? ids[0] : "";

@@ -294,6 +294,8 @@ Store::Store(const std::string& path, bool durable) {
 Store::~Store() {
     serials_.reset();
     counts_.reset();
+    all_asks_.reset();
+    filtered_asks_.reset();
     sqlite3_close(db_);
 }
 
@@ -929,11 +931,12 @@ std::vector<Store::Keyed> Store::keyed_since(int64_t t) {
 }
 
 std::vector<Store::PartAsk> Store::part_asks(const std::string& state) {
-    Stmt s(db_, state.empty()
+    ReadCursor cursor(state.empty() ? all_asks_ : filtered_asks_, db_, state.empty()
                     ? "SELECT request_id, part, station, kind, tag, state, sent_id, asked, at FROM part_asks"
                       " ORDER BY asked, request_id, part"
                     : "SELECT request_id, part, station, kind, tag, state, sent_id, asked, at FROM part_asks"
                       " WHERE state = ? ORDER BY asked, request_id, part");
+    Stmt& s = cursor.get();
     if (!state.empty()) s.bind(1, state);
     std::vector<PartAsk> out;
     while (s.step()) {

@@ -5,6 +5,7 @@
 #include <sqlite3.h>
 
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -52,6 +53,27 @@ public:
 
 private:
     sqlite3_stmt* s_ = nullptr;
+};
+
+// One slot per fixed query and connection. The caller holds the owner
+// lock for this whole scope. End even a partial read before unlocking so
+// the next call sees fresh rows and a writer can advance the WAL.
+class ReadCursor {
+public:
+    ReadCursor(std::unique_ptr<Stmt>& slot, sqlite3* db, const char* sql) {
+        if (!slot) slot = std::make_unique<Stmt>(db, sql);
+        stmt_ = slot.get();
+    }
+    ~ReadCursor() {
+        stmt_->reset();
+        stmt_->clear_bindings();
+    }
+    ReadCursor(const ReadCursor&) = delete;
+    ReadCursor& operator=(const ReadCursor&) = delete;
+    Stmt& get() const { return *stmt_; }
+
+private:
+    Stmt* stmt_;
 };
 
 }  // namespace pna
