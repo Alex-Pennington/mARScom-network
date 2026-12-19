@@ -88,9 +88,23 @@ int main(int argc, char** argv) {
         row.dst = "B";
         row.id = "routine";
         q.insert(row);
+        // A failed step must roll back the earlier update and release
+        // the cached insert, including transient binary bindings.
+        bool failed = false;
+        try {
+            q.atomic([&] {
+                q.set_state("routine", "held", "rollback");
+                q.insert(row);
+            });
+        } catch (const std::runtime_error&) { failed = true; }
+        CHECK(failed);
+        CHECK(observer.get("routine")->state == "queued");
+        row.body = std::string("a\0b", 3);
         row.prec = 'Z';
         row.id = "flash";
         q.insert(row);
+        CHECK(observer.get("flash")->body == row.body);
+        CHECK(observer.get("routine")->body.empty());
         CHECK(q.next_to_send(100).value().id == "flash");
         q.mark_sending("flash");
         CHECK(observer.counts().sending == 1);

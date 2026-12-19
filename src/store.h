@@ -277,6 +277,8 @@ private:
     sqlite3* db_ = nullptr;
     std::unique_ptr<Stmt> message_read_, back_read_, receipt_read_, reception_read_;
     std::unique_ptr<Stmt> all_asks_, filtered_asks_;
+    struct WriteQueries;
+    std::unique_ptr<WriteQueries> writes_;
     struct SerialQuery;
     std::unique_ptr<SerialQuery> serials_;
     struct CountQueries;

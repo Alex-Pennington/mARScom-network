@@ -76,6 +76,26 @@ struct Store::CountQueries {
     };
 };
 
+// Cache SQL, never results or transaction state. A connection may be
+// called by more than one owner. Serialize binding through reset and free
+// every transient parameter even when sqlite3_step reports an error.
+struct Store::WriteQueries {
+    std::mutex mu;
+    std::unique_ptr<Stmt> insert, state, sending, sent, event;
+    struct Use {
+        std::lock_guard<std::mutex> lock;
+        Stmt& stmt;
+        Use(WriteQueries& q, std::unique_ptr<Stmt>& slot, sqlite3* db, const char* sql)
+            : lock(q.mu), stmt(prepare(slot, db, sql)) {}
+        ~Use() { stmt.reset(); stmt.clear_bindings(); }
+    private:
+        static Stmt& prepare(std::unique_ptr<Stmt>& slot, sqlite3* db, const char* sql) {
+            if (!slot) slot = std::make_unique<Stmt>(db, sql);
+            return *slot;
+        }
+    };
+};
+
 // RETURNING keeps allocation and retrieval in one statement, even across
 // connections. Finish the statement before replying so commit errors propagate.
 struct Store::SerialQuery {
@@ -284,6 +304,7 @@ Store::Store(const std::string& path, bool durable) {
                  " at INTEGER NOT NULL)");
             exec("CREATE INDEX IF NOT EXISTS inbox_receipts_msg ON inbox_receipts(msg_id)");
         });
+        writes_ = std::make_unique<WriteQueries>();
         counts_ = std::make_unique<CountQueries>(db_);
         if (sqlite3_libversion_number() >= 3035000)
             serials_ = std::make_unique<SerialQuery>(db_);
@@ -295,6 +316,7 @@ Store::Store(const std::string& path, bool durable) {
 }
 
 Store::~Store() {
+    writes_.reset();
     serials_.reset();
     counts_.reset();
     message_read_.reset();
@@ -350,9 +372,10 @@ void Store::atomic(const std::function<void()>& writes) {
 }
 
 void Store::insert(const Message& m) {
-    Stmt s(db_,
+    WriteQueries::Use use(*writes_, writes_->insert, db_,
            "INSERT INTO messages(id, direction, src, dst, prec, body, state, attempts, created_at,"
            " updated_at, next_try_at, last_error, world, want_channel, link, resend_of, payload_mode, transport) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+    auto& s = use.stmt;
     s.bind(1, m.id).bind(2, m.direction).bind(3, m.src).bind(4, m.dst).bind(5, std::string(1, m.prec));
     s.bind_blob(6, m.body).bind(7, m.state).bind(8, static_cast<int64_t>(m.attempts));
     s.bind(9, m.created_at).bind(10, m.updated_at).bind(11, m.next_try_at).bind(12, m.last_error);
@@ -458,14 +481,17 @@ std::optional<Message> Store::next_to_send(int64_t now, const std::function<bool
 }
 
 void Store::set_state(const std::string& id, const std::string& state, const std::string& error) {
-    Stmt s(db_, "UPDATE messages SET state = ?, last_error = ?, updated_at = ? WHERE id = ?");
+    WriteQueries::Use use(*writes_, writes_->state, db_,
+           "UPDATE messages SET state = ?, last_error = ?, updated_at = ? WHERE id = ?");
+    auto& s = use.stmt;
     s.bind(1, state).bind(2, error).bind(3, now_utc()).bind(4, id);
     s.step();
 }
 
 void Store::mark_sending(const std::string& id) {
-    Stmt s(db_,
+    WriteQueries::Use use(*writes_, writes_->sending, db_,
            "UPDATE messages SET state = 'sending', attempts = attempts + 1, updated_at = ? WHERE id = ?");
+    auto& s = use.stmt;
     s.bind(1, now_utc()).bind(2, id);
     s.step();
 }
@@ -514,8 +540,9 @@ QueueCounts Store::counts() {
 }
 
 void Store::mark_sent(const std::string& id, int64_t ack_due, bool delivered) {
-    Stmt s(db_,
+    WriteQueries::Use use(*writes_, writes_->sent, db_,
            "UPDATE messages SET state = ?, sends = sends + 1, next_try_at = ?, updated_at = ? WHERE id = ?");
+    auto& s = use.stmt;
     s.bind(1, delivered ? "delivered" : "sent").bind(2, ack_due).bind(3, now_utc()).bind(4, id);
     s.step();
 }
@@ -787,7 +814,9 @@ bool Store::flag(const std::string& key) {
 }
 
 void Store::log_event(const std::string& msg_id, const std::string& text) {
-    Stmt s(db_, "INSERT INTO events(ts, msg_id, text) VALUES(?,?,?)");
+    WriteQueries::Use use(*writes_, writes_->event, db_,
+           "INSERT INTO events(ts, msg_id, text) VALUES(?,?,?)");
+    auto& s = use.stmt;
     s.bind(1, now_utc()).bind(2, msg_id).bind(3, text);
     s.step();
 }
