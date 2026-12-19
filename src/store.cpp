@@ -59,8 +59,11 @@ struct Store::CountQueries {
     Stmt states, receipts, unacked;
     explicit CountQueries(sqlite3* db)
         : states(db, "SELECT state, COUNT(*) FROM messages GROUP BY state"),
-          receipts(db, "SELECT COUNT(DISTINCT r.receipt_msg_id) FROM messages m JOIN out_receipts r"
-                       " ON r.out_id = m.id WHERE m.direction = 'out'"),
+          // Stream distinct receipt IDs in index order. Probe the message PK
+          // for each association, retaining the outbound and orphan filters.
+          receipts(db, "SELECT COUNT(*) FROM (SELECT DISTINCT r.receipt_msg_id"
+                       " FROM out_receipts r INDEXED BY out_receipts_rx CROSS JOIN messages m"
+                       " WHERE m.id = r.out_id AND m.direction = 'out')"),
           unacked(db, "SELECT COUNT(*) FROM messages m WHERE m.direction = 'out' AND m.state = 'unacked'"
                       " AND NOT EXISTS (SELECT 1 FROM out_receipts r WHERE r.out_id = m.id)") {}
     struct Read {

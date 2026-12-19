@@ -122,6 +122,22 @@ int main(int argc, char** argv) {
         CHECK(q.counts().sent == 1);
         CHECK(!q.next_to_send(151));
         CHECK(q.get("flash").value().state == "sent");
+        CHECK(observer.counts().receipted == 0);
+        sqlite3* receipts = nullptr;
+        CHECK(sqlite3_open(db.c_str(), &receipts) == SQLITE_OK);
+        CHECK(sqlite3_exec(receipts, "BEGIN; INSERT INTO out_receipts VALUES"
+            "('flash','one','B',1),('routine','one','B',1),('missing','orphan','B',2)",
+            nullptr, nullptr, nullptr) == SQLITE_OK);
+        CHECK(observer.counts().receipted == 0);
+        CHECK(sqlite3_exec(receipts, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK);
+        CHECK(observer.counts().receipted == 1);
+        CHECK(sqlite3_exec(receipts, "UPDATE out_receipts SET receipt_msg_id='two' WHERE out_id='flash'",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+        CHECK(q.counts().receipted == 2);
+        CHECK(sqlite3_exec(receipts, "UPDATE messages SET direction='in' WHERE id='flash'",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+        CHECK(observer.counts().receipted == 1);
+        CHECK(sqlite3_close(receipts) == SQLITE_OK);
     }
     std::filesystem::remove_all(dir);
     return check::report("network");
