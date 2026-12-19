@@ -271,9 +271,13 @@ static void operator_hand(const fs::path& dir) {
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     CHECK(m->count() == 1);
     CHECK(!ok(api(*c, "{\"cmd\":\"release\",\"id\":\"" + id + "\"}")));
-    // Requeue: fresh counts, and it goes.
+    // Stop dispatch while inspecting the reset. Otherwise the sender can
+    // increment attempts between requeue, the API state read and get().
+    CHECK(ok(api(*c, R"({"cmd":"emcon","on":"Y"})")) && c->emcon());
     r = api(*c, "{\"cmd\":\"requeue\",\"id\":\"" + id + "\"}");
     CHECK(ok(r) && str(r, "state") == "queued" && c->get(id)->attempts == 0);
+    CHECK(m->count() == 1);
+    CHECK(ok(api(*c, R"({"cmd":"emcon","on":"N"})")) && !c->emcon());
     CHECK(wait_for([&] { return m->count() == 2; }));
     m->finish();
     CHECK(!ok(api(*c, R"({"cmd":"cancel","id":"NOPE-1"})")) && !ok(api(*c, R"({"cmd":"requeue"})")));
