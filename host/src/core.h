@@ -520,6 +520,10 @@ private:
     std::unique_ptr<ModemDriver> modem_;
     Store store_;
     FrameParser parser_;
+    // Only the instant pair has one serialized byte stream with no decode metadata.
+    std::mutex pair_stream_mu_;
+    FrameParser pair_parser_;
+    size_t pair_drops_ = 0;  // published under mu_ for status readers
 
     std::mutex mu_;
     // An answer waiting to go out: a PNA1 ACK frame, or (raw set) CP's

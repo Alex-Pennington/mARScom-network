@@ -156,6 +156,12 @@ int main() {
         a.start();
         b.start();
         std::string error;
+        // Partial frames stay private until complete. A bad header still
+        // increments the published counter and the next valid frame recovers.
+        gate->play(std::string(1, char(1)) + "BAD");
+        CHECK(b.status().frames_dropped == 0);
+        gate->play("\n");
+        CHECK(b.status().frames_dropped == 1);
         auto id = a.submit("B", 'R', "EARLY ACK", &error, SendOpts::in("mars"));
         CHECK(!id.empty());
         CHECK(wait_for([&] { return gate->pending && state_of(a, id) == "acked"; }));

@@ -17,6 +17,22 @@ void Core::sis_in(const SisIndication& in) {
 
 void Core::handle_rx(const std::string& bytes) {
     raw_rx(bytes);
+    // An instant loopback port feeds seven-byte fragments. Buffer incomplete
+    // frames without contending with the sender's durable completion record.
+    // Keep ordered delivery and the original parser for timed or radio input.
+    const bool streaming = cfg_.instant_loopback && cfg_.tx_gap_s == 0;
+    std::unique_lock<std::mutex> stream(pair_stream_mu_, std::defer_lock);
+    std::vector<Frame> frames, damaged;
+    std::string outside;
+    if (streaming) {
+        stream.lock();
+        const auto dropped = pair_parser_.dropped();
+        frames = pair_parser_.feed(bytes);
+        damaged = pair_parser_.take_garbled();
+        outside = pair_parser_.take_loose();
+        if (frames.empty() && damaged.empty() && outside.empty() && pair_parser_.dropped() == dropped)
+            return;
+    }
     // Destroyed after the lock guard, including on a later callback failure.
     // Keep each condition alive if a reader times out during the handoff.
     struct Notify {
@@ -59,7 +75,10 @@ void Core::handle_rx(const std::string& bytes) {
         if (size_t n = parser_.cut_short())
             log("DEC-" + sha.substr(0, 12), "new burst: discarded " + std::to_string(n) +
                                                 " incomplete bytes from the preceding transfer");
-    auto frames = parser_.feed(bytes);
+    if (streaming)
+        pair_drops_ = pair_parser_.dropped();
+    else
+        frames = parser_.feed(bytes);
     // A decode's bytes (a sha256 came with them) are one whole burst: a frame
     // still short at its end never gets the rest, so it is dropped here and
     // the next decode starts clean. Bytes a link gives in pieces (no decode)
@@ -68,7 +87,8 @@ void Core::handle_rx(const std::string& bytes) {
         if (size_t n = parser_.cut_short())
             log("DEC-" + sha.substr(0, 12), "the burst ended inside a PNA1 frame: its last " + std::to_string(n) +
                                                 " bytes dropped, not carried into the next decode");
-    for (const Frame& f : parser_.take_garbled()) {
+    if (!streaming) damaged = parser_.take_garbled();
+    for (const Frame& f : damaged) {
         // The header checked, the body didn't: keep what came, ack nothing,
         // so the sender's ack timer sends it again.
         if (!is_own_address(f.dst) && !is_broadcast(f.dst)) continue;
@@ -79,7 +99,7 @@ void Core::handle_rx(const std::string& bytes) {
                  "garbled copy of " + f.id + " from " + f.src + ": not acked, so it should come again; or ask for a repeat");
         store_.frame_ack(gid, "none", "heard garbled: not acked, so it should come again", true);
     }
-    loose_in(parser_.take_loose());
+    loose_in(streaming ? outside : parser_.take_loose());
     for (const Frame& f : frames) {
         // Any frame from a station puts it on frequency: open nets check it in,
         // and its unacked traffic goes again.
