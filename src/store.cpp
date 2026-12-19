@@ -297,6 +297,10 @@ Store::Store(const std::string& path, bool durable) {
 Store::~Store() {
     serials_.reset();
     counts_.reset();
+    message_read_.reset();
+    back_read_.reset();
+    receipt_read_.reset();
+    reception_read_.reset();
     all_asks_.reset();
     filtered_asks_.reset();
     sqlite3_close(db_);
@@ -363,7 +367,8 @@ bool Store::exists(const std::string& id) {
 }
 
 std::optional<Message> Store::get(const std::string& id) {
-    Stmt s(db_, (std::string("SELECT ") + kCols + " FROM messages WHERE id = ?").c_str());
+    ReadCursor cursor(message_read_, db_, (std::string("SELECT ") + kCols + " FROM messages WHERE id = ?").c_str());
+    auto& s = cursor.get();
     s.bind(1, id);
     if (!s.step()) return std::nullopt;
     return row(s);
@@ -723,14 +728,16 @@ bool Store::close_receipted_copies(const OutReceipt& r, const std::vector<Messag
 }
 
 std::optional<Store::OutReceipt> Store::out_receipt(const std::string& out_id) {
-    Stmt s(db_, "SELECT out_id, receipt_msg_id, by, at FROM out_receipts WHERE out_id = ?");
+    ReadCursor cursor(back_read_, db_, "SELECT out_id, receipt_msg_id, by, at FROM out_receipts WHERE out_id = ?");
+    auto& s = cursor.get();
     s.bind(1, out_id);
     if (!s.step()) return std::nullopt;
     return OutReceipt{s.text(0), s.text(1), s.text(2), s.i64(3)};
 }
 
 std::optional<Store::OutReceipt> Store::receipt_for(const std::string& receipt_id) {
-    Stmt s(db_, "SELECT out_id, receipt_msg_id, by, at FROM out_receipts WHERE receipt_msg_id = ? ORDER BY rowid LIMIT 1");
+    ReadCursor cursor(receipt_read_, db_, "SELECT out_id, receipt_msg_id, by, at FROM out_receipts WHERE receipt_msg_id = ? ORDER BY rowid LIMIT 1");
+    auto& s = cursor.get();
     s.bind(1, receipt_id);
     if (!s.step()) return std::nullopt;
     return OutReceipt{s.text(0), s.text(1), s.text(2), s.i64(3)};
@@ -965,7 +972,8 @@ void Store::put_reception(const ReceptionRow& r) {
 }
 
 std::optional<Store::ReceptionRow> Store::reception(const std::string& msg_id) {
-    Stmt s(db_, "SELECT msg_id, sha256, report, block, at FROM reception WHERE msg_id = ?");
+    ReadCursor cursor(reception_read_, db_, "SELECT msg_id, sha256, report, block, at FROM reception WHERE msg_id = ?");
+    auto& s = cursor.get();
     s.bind(1, msg_id);
     if (!s.step()) return std::nullopt;
     return ReceptionRow{s.text(0), s.text(1), s.text(2), s.text(3), s.i64(4)};

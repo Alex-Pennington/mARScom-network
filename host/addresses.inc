@@ -57,7 +57,8 @@ bool Ops::book_remove(const std::string& name) {
 
 std::optional<BookEntry> Ops::book_get(const std::string& name) {
     std::lock_guard<std::recursive_mutex> g(mu_);
-    Stmt s(db_, "SELECT name, kind, call, ri, ale, members, note, source, world FROM book WHERE name = ?");
+    ReadCursor cursor(book_name_read_, db_, "SELECT name, kind, call, ri, ale, members, note, source, world FROM book WHERE name = ?");
+    auto& s = cursor.get();
     s.bind(1, book_key(name));
     if (!s.step()) return std::nullopt;
     return row_entry(s);
@@ -68,9 +69,10 @@ std::optional<BookEntry> Ops::book_find(const std::string& any) {
     if (k.empty()) return std::nullopt;
     if (auto e = book_get(k)) return e;
     std::lock_guard<std::recursive_mutex> g(mu_);
-    Stmt s(db_,
+    ReadCursor cursor(book_alias_read_, db_,
            "SELECT name, kind, call, ri, ale, members, note, source, world FROM book"
            " WHERE call = ?1 OR ri = ?1 OR ale = ?1 ORDER BY name LIMIT 1");
+    auto& s = cursor.get();
     s.bind(1, k);
     if (!s.step()) return std::nullopt;
     return row_entry(s);
