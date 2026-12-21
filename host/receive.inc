@@ -12,10 +12,10 @@ void Core::sis_in(const SisIndication& in) {
     guarded("decode", [&] { decode_in(d); });
     // A complete MELPe container is speech, not a stream of message frames.
     if (melpe_clip_rate(d.bytes).empty())
-        guarded("receive", [&] { handle_rx(d.bytes); });
+        guarded("receive", [&] { handle_rx(d.bytes, true); });
 }
 
-void Core::handle_rx(const std::string& bytes) {
+void Core::handle_rx(const std::string& bytes, bool from_sis) {
     raw_rx(bytes);
     // An instant loopback port feeds seven-byte fragments. Buffer incomplete
     // frames without contending with the sender's durable completion record.
@@ -48,7 +48,6 @@ void Core::handle_rx(const std::string& bytes) {
         late = p->second;
         pending_late_.erase(p);
     }
-    if (!bytes.empty() && !late) last_air_ = std::chrono::steady_clock::now();
     // These bytes' service: their decode's (given on this thread), else the link's.
     std::string svc = cfg_.rx_service;
     if (auto p = pending_service_.find(std::this_thread::get_id()); p != pending_service_.end()) {
@@ -60,13 +59,20 @@ void Core::handle_rx(const std::string& bytes) {
         sha = p->second;
         pending_sha_.erase(p);
     }
-    // Bare text held from a capture of another service is taken as it stands
-    // first, in its own service, before these bytes join it.
-    if (!loose_.empty() && loose_service_ != svc) {
+    // In controller mode SIS owns live responses. A scanner can recover
+    // traffic before or after that indication, or after a restart. Keep the
+    // message and its reception evidence but never turn a replay into a new
+    // on-air event. In particular, a payload hash cannot distinguish a real
+    // retransmission on SIS from a second copy of the same scanner verdict.
+    const bool passive = !from_sis && sis_link();
+    if (!bytes.empty() && !late && !passive) last_air_ = std::chrono::steady_clock::now();
+    // Never concatenate held text across services or response authorities.
+    if (!loose_.empty() && (loose_service_ != svc || loose_passive_ != passive)) {
         rx_service_ = loose_service_;
         rx_sha_ = loose_sha_;
         cut_loose(true);
     }
+    loose_passive_ = passive;
     rx_service_ = loose_service_ = svc;
     rx_sha_ = loose_sha_ = sha;
     // A whole decode begins a new burst. An earlier incremental transfer
@@ -92,7 +98,7 @@ void Core::handle_rx(const std::string& bytes) {
         // The header checked, the body didn't: keep what came, ack nothing,
         // so the sender's ack timer sends it again.
         if (!is_own_address(f.dst) && !is_broadcast(f.dst)) continue;
-        heard(f.src);
+        if (!passive) heard(f.src);
         if (store_.exists(f.id)) continue;
         const std::string gid = f.id + "-G" + std::to_string(now_utc());
         store_in(gid, f.src, f.dst, f.prec, f.body, "garbled",
@@ -103,7 +109,7 @@ void Core::handle_rx(const std::string& bytes) {
     for (const Frame& f : frames) {
         // Any frame from a station puts it on frequency: open nets check it in,
         // and its unacked traffic goes again.
-        heard(f.src);
+        if (!passive) heard(f.src);
         const bool to_all = is_broadcast(f.dst);
         if (!to_all && !is_own_address(f.dst)) {
             if (f.type == FrameType::Msg && !store_.exists(f.id)) {
@@ -119,6 +125,7 @@ void Core::handle_rx(const std::string& bytes) {
             continue;
         }
         if (f.type == FrameType::Ack) {
+            if (passive) continue;  // a historical ACK cannot settle a current send
             auto m = store_.get(f.id);
             if (m && m->direction == "out" && m->dst == f.src) {
                 if (m->state != "acked" && m->state != "delivered") {
@@ -154,6 +161,7 @@ void Core::handle_rx(const std::string& bytes) {
                                  true);
         };
         if (duplicate) {
+            if (passive) continue;  // preserve the live frame ACK's state
             log(f.id, to_all ? "heard the broadcast from " + f.src + " again"
                              : "duplicate from " + f.src + ", acking again");
         } else {
@@ -202,6 +210,10 @@ void Core::handle_rx(const std::string& bytes) {
                               ": send them again with parts_resend " + f.id);
             if (station::sealed_head(f.body, sh) && id_ && sh.to == id_->station)
                 log(f.id, "a sealed key tape for " + sh.net + " from " + sh.from + " came in: open it with keys open " + f.id);
+        }
+        if (passive) {
+            store_.frame_ack(f.id, "none", "scanner recovery: live SIS owns responses", true);
+            continue;
         }
         // A QSL receipt in a frame: its body is the chat line (Transport).
         receipt_in(f.id, f.body);

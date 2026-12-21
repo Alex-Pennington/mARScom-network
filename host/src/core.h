@@ -451,7 +451,7 @@ private:
                       const SendOpts& options, const std::function<std::string()>& render);
     void loop();
     void wake_loopback_locked();  // caller holds mu_
-    void handle_rx(const std::string& bytes);
+    void handle_rx(const std::string& bytes, bool from_sis = false);
     void decode_in(const ModemDecode& d);
     // link = controller: one S_UNIDATA_INDICATION, one decoded bare 110A burst
     // (docs/api.md, Keying). Read as a capture's decode is: decode_in, then
@@ -583,6 +583,7 @@ private:
     // The service of the bare text held in loose_: a capture of another
     // service flushes it first, so two captures' text is never mixed.
     std::string loose_service_;
+    bool loose_passive_ = false;  // held text came from a scanner alongside a live SIS controller
     std::shared_ptr<keys::Keyring> keys_;
     void tie_cipher();
     mutable std::mutex cipher_mu_;

@@ -132,6 +132,20 @@ int main() {
             write(cap / "a.m110a.0.bin", "HELLO");
             CHECK(wait_for([&] { return rx.text() == "HELLO"; }, 2000));
 
+            // Declined payloads may still exist locally. None is traffic.
+            write(cap / "stale.bin", "DATA");
+            int i = 0;
+            for (auto flag : {R"("success":false)", R"("success":0)", R"("withheld":{})",
+                              R"("waveform":"110D","eom":0)", R"("waveform":"110B-AppC","eom":false)",
+                              R"("waveform":"110D")", R"("waveform":"110B-AppC","eom":1,"complete":false)",
+                              R"("modem_verdict":"no-eom")", R"("result":"content wrong")",
+                              R"("sha256":false)", R"("payload_bytes":"bad")"})
+                write(cap / ("refused" + std::to_string(++i) + ".modems.json"),
+                      std::string(R"({"verdicts":[{"payload_file":"stale.bin",)") + flag + "}]}");
+            write(cap / "link.bin", "\x90\xeb" "DATA");
+            write(cap / "link.modems.json", listing("link.bin", "\x90\xeb" "DATA"));
+            write(cap / "history.modems.json", "{\"archive_only\":true," + listing("stale.bin", "DATA").substr(1));
+
             // Wrong digest: never delivered, given up after settle_ms.
             write(cap / "b.m110a.0.bin", "BAD");
             write(cap / "b.modems.json", listing("b.m110a.0.bin", "BAD", false));

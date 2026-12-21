@@ -1730,6 +1730,95 @@ int main() {
         f.stop();
     }
 
+    // The same PNA frame can arrive on SIS and in a scanner listing in either
+    // order. Hold answers under EMCON so we count attempts without any send.
+    {
+        FakeController f;
+        f.dir = base;
+        f.start({"mars", "amateur"});
+        const auto home = base / "RX-BOTH";
+        auto s = std::make_unique<Station>(home, base);
+        s->core->set_emcon(true);
+        CHECK(wait_for([&] { return s->link->bound("mars", false); }, 5000));
+        auto frame = [](std::string id) {
+            Frame x;
+            x.type = FrameType::Msg;
+            x.id = id;
+            x.src = "FARSTN";
+            x.dst = "AAA";
+            x.prec = 'R';
+            x.body = "RX " + id;
+            return encode(x);
+        };
+        auto live = [&](const std::string& data, int count) {
+            auto ind = s5066::unidata_indication(0, 13, s5066::kBroadcastAddress,
+                                                  s5066::kNonArqBroadcast, 0, 0, data);
+            CHECK(f.indicate("mars", 13, ind));
+            CHECK(wait_for([&] { return s->core->status().acks_waiting >= count; }, 3000));
+            CHECK(s->core->status().acks_waiting == count);
+        };
+        auto capture = [&](const std::string& name, const std::string& data, bool archive = false) {
+            const fs::path cap(s->gc.captures_dir);
+            const auto bin = name + ".m110d.1.bin";
+            std::ofstream(cap / bin, std::ios::binary) << data;
+            {
+                std::ofstream o(cap / (name + ".modems.json"));
+                if (archive) o << "{\"recording\":\"rec/2000-01-01/archive.flac\",";
+                else o << "{";
+                o << "\"service\":\"mars\",\"verdicts\":[{\"waveform\":\"110D\",\"payload_file\":\""
+                  << bin << "\",\"payload_bytes\":" << data.size() << ",\"sha256\":\"" << sha256_hex(data)
+                  << "\",\"success\":1,\"eom\":1}]}";
+            }
+            CHECK(wait_for([&] {
+                std::ifstream in(s->gc.state_file);
+                for (std::string line; std::getline(in, line);)
+                    if (line == name + ".modems.json") return true;
+                return false;
+            }, 3000));
+        };
+        auto rows = [&](const std::string& id) {
+            const auto dec = "DEC-" + sha256_hex(frame(id)).substr(0, 12);
+            int messages = 0, decodes = 0;
+            for (const auto& row : s->core->list(100)) {
+                if (row.id == id) ++messages;
+                if (row.id == dec) ++decodes;
+            }
+            CHECK(messages == 1 && decodes == 1);
+            CHECK(!s->core->receipt_for(id));
+        };
+        live(frame("LIVE-FIRST"), 1);
+        capture("late", frame("LIVE-FIRST"));
+        capture("retry", frame("LIVE-FIRST"));
+        rows("LIVE-FIRST");
+        CHECK(s->core->status().acks_waiting == 1);
+        capture("early", frame("CAP-FIRST"));
+        rows("CAP-FIRST");
+        live(frame("CAP-FIRST"), 2);
+        rows("CAP-FIRST");
+        // A genuine live repeat still needs an ACK.
+        live(frame("LIVE-FIRST"), 3);
+        rows("LIVE-FIRST");
+        const std::string chat = "chat|FARSTN24020200555|AAA DE FARSTN // \r\n\r\nHOW COPY\r\n\r\n // K 24-0202Z";
+        capture("chat-first", chat);
+        CHECK(s->core->status().acks_waiting == 3);
+        live(chat, 4);
+        capture("chat-again", chat);
+        CHECK(s->core->get("CHAT-FARSTN24020200555").has_value());
+        capture("misplaced", frame("ARCHIVE"), true);
+        CHECK(!s->core->get("ARCHIVE"));
+        CHECK(s->core->status().acks_waiting == 4);
+        CHECK(f.count_reqs() == 0);
+        s.reset();
+        s = std::make_unique<Station>(home, base);
+        CHECK(s->core->emcon());
+        capture("after-restart", frame("LIVE-FIRST"));
+        rows("LIVE-FIRST");
+        CHECK(s->core->status().acks_waiting == 0);
+        CHECK(f.count_reqs() == 0);
+        s.reset();
+        f.stop();
+    }
+
     // ---- each decode is a whole burst: a frame cut short at its end (the scanner caught only part
     //      of it) is dropped there, and never swallows the next decode's bytes. A complete receipt
     //      over SIS after it, or a complete frame in the next capture, is still read.
@@ -1790,6 +1879,12 @@ int main() {
         CHECK(wait_for([&] { return read_listing("20991231T004000Z_net-1"); }, 5000));
         const std::string rcpt =
             frame("FARSTN-QSL-0041", "FARSTN", "AAA", "AAA-CM DE FARSTN-CM//QSL _R_AAA #0041 3331200/FARSTN  //1200K");
+        // Recovery records the frame and DEC evidence without settling the
+        // outgoing send. Its live receipt is authoritative even when second.
+        listing("scan-rcpt", rcpt);
+        CHECK(wait_for([&] { return read_listing("scan-rcpt"); }, 5000));
+        CHECK(s.core->get("FARSTN-QSL-0041") && s.core->get(dec_id(rcpt)));
+        CHECK(!s.core->out_receipt(out) && !s.core->receipt_for("FARSTN-QSL-0041"));
         CHECK(f.indicate("mars", 13, ind(rcpt)));
         const bool receipted = wait_for([&] { return s.core->out_receipt(out).has_value(); }, 5000);
         CHECK(receipted);
@@ -1797,6 +1892,14 @@ int main() {
             for (auto& ev : s.core->events(0, 5000)) std::cerr << "  " << ev.msg_id << ": " << ev.text << "\n";
         if (auto r = s.core->out_receipt(out)) CHECK(r->by == "FARSTN" && r->receipt_id == "FARSTN-QSL-0041");
         CHECK(s.core->get("FARSTN-QSL-0041").has_value());
+        listing("retry-rcpt", rcpt);
+        CHECK(wait_for([&] { return read_listing("retry-rcpt"); }, 5000));
+        CHECK(s.core->receipt_for("FARSTN-QSL-0041").has_value());
+        int settled = 0;
+        for (const auto& ev : s.core->events(0, 5000))
+            if (ev.msg_id == out && has(ev.text, "receipted by FARSTN at ")) ++settled;
+        CHECK(settled == 1);
+        CHECK(!has(s.events_text(), "the receipt from FARSTN heard again"));
         // The cut is said once, on the truncated burst's own row, and counted.
         bool said = false;
         for (auto& ev : s.core->events(0, 5000))

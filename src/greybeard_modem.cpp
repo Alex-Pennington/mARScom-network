@@ -447,6 +447,14 @@ bool GreybeardModem::handle_listing(const std::string& key, const std::string& n
         if (give_up) event("skipped " + name + ": not readable JSON");
         return give_up;  // may still be being written
     }
+    // A worker result is recovery evidence only. Normally decode_folders
+    // excludes these entirely. Do not replay one even if a staging directory
+    // was copied or mistakenly mounted under a scanner's watched folder.
+    auto marked = [](const JsonValue* x) { return x && !(x->type == JsonValue::Type::Bool && !x->b); };
+    if (v.get("recording") || v.get("recording_sha256") || marked(v.get("archive_only"))) {
+        event("skipped " + name + ": offline recording or historical replay");
+        return true;
+    }
     auto entries = entries_of(v);
     // The capture's sidecar, beside its listing: its channel's label and service.
     std::string side_label, side_service, side_radio;
@@ -486,6 +494,14 @@ bool GreybeardModem::handle_listing(const std::string& key, const std::string& n
         const JsonValue* kind = e->get("payload_kind");
         if (e->get("waveform") && !first_of(*e, {"payload_file", "file", "name", "path", "bin"})) continue;
         if (kind && kind->type == JsonValue::Type::String && kind->s.find("harris") != std::string::npos) continue;
+        // Respect an explicit refusal even if a stale payload is still present.
+        auto affirmative = [](const JsonValue& x) {
+            return (x.type == JsonValue::Type::Bool && x.b) || (x.type == JsonValue::Type::Number && x.n == 1);
+        };
+        if (marked(e->get("withheld"))) continue;
+        if (const auto* result = e->get("result"); result && result->s == "content wrong") continue;
+        if (const auto* success = e->get("success"); success && !affirmative(*success)) continue;
+        if (const auto* verdict = e->get("modem_verdict"); verdict && verdict->s != "accepted") continue;
         ++listed;
         const JsonValue* f = first_of(*e, {"payload_file", "file", "name", "path", "bin"});
         const JsonValue* n = first_of(*e, {"payload_bytes", "bytes", "size", "byte_count", "length"});
@@ -500,8 +516,8 @@ bool GreybeardModem::handle_listing(const std::string& key, const std::string& n
         std::string data;
         auto whole = [&](const std::string& d) {
             bool ok = read_file(fs::path(d) / f->s, data);
-            if (ok && n && n->type == JsonValue::Type::Number && static_cast<double>(data.size()) != n->n) ok = false;
-            if (ok && h && h->type == JsonValue::Type::String && sha256_hex(data) != h->s) ok = false;
+            if (ok && n && (n->type != JsonValue::Type::Number || static_cast<double>(data.size()) != n->n)) ok = false;
+            if (ok && h && (h->type != JsonValue::Type::String || sha256_hex(data) != h->s)) ok = false;
             return ok;
         };
         bool good = whole(in.dir);
@@ -524,6 +540,15 @@ bool GreybeardModem::handle_listing(const std::string& key, const std::string& n
             d.waveform_assumed = true;
         }
         for (auto& c : d.waveform) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        if (d.waveform == "110D" || d.waveform == "110B-APPC") {
+            // Modern verdicts carry EOM. Older files-only listings have no verdict fields.
+            const auto* end = e->get("eom");
+            if (end ? !affirmative(*end) : v.get("verdicts") != nullptr) continue;
+            if (const auto* complete = e->get("complete"); complete && !affirmative(*complete)) continue;
+        }
+        // D_PDUs belong to the link node. A file replay must never feed them
+        // to the core as a fresh U_PDU (also withheld by the scanner hook).
+        if (data.compare(0, 2, "\x90\xeb") == 0) continue;
         d.sha256 = sha256_hex(data);
         d.bytes = std::move(data);
         d.label = side_label;
