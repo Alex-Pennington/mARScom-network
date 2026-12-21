@@ -118,7 +118,7 @@ void Core::tick() {
         std::chrono::steady_clock::now() - last_loose_ >= std::chrono::seconds(cfg_.loose_quiet_s)) {
         rx_service_ = loose_service_;  // the held text's own service
         rx_sha_ = loose_sha_;          // and its burst's
-        cut_loose(true);
+        flush_loose();
     }
 
     if (emcon_) return;

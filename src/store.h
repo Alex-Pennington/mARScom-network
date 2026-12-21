@@ -47,6 +47,8 @@ struct Message {
     std::string payload_mode;  // chosen at compose, or empty for the controller default
     std::string resend_of; // original outbound row of a whole-message retransmit
     std::string link;     // "plain": sent as the text alone (PLAIN); "" the station's link format
+    // True until this exact controller-mode recovery is also heard on live SIS.
+    bool scanner_only = false;
 };
 
 // One line of the event log (events table rowid is its number).
@@ -86,6 +88,8 @@ public:
     // publish effects outside the database only after this returns.
     void atomic(const std::function<void()>& writes);
     void insert(const Message& m);
+    // Caller has matched the live copy under the Core lock.
+    bool confirm_live(const std::string& id, const std::string& service);
     bool exists(const std::string& id);
     // Deletes a message and its plain copy (purge). Its event lines stay.
     void remove(const std::string& id);
@@ -175,8 +179,8 @@ public:
     std::optional<OutReceipt> receipt_for(const std::string& receipt_id);  // by the received receipt's row
     // A receipted message goes no more by itself: its ack timer is cleared,
     // and a resend the timer queued goes back to sent (true when one did).
-    // The outgoing message whose body starts with prefix (a CP chat's ID).
-    std::optional<Message> out_with_prefix(const std::string& prefix);
+    // An outgoing CP chat by ID. Standalone links may omit the service filter.
+    std::optional<Message> out_with_prefix(const std::string& prefix, const std::string& service = {});
 
     // How each station is reached (core.h LinkFormat): "pna1" (the
     // default) or "plain".

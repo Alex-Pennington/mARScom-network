@@ -132,6 +132,47 @@ int main() {
             write(cap / "a.m110a.0.bin", "HELLO");
             CHECK(wait_for([&] { return rx.text() == "HELLO"; }, 2000));
 
+            // Declined payloads may still exist locally. None is traffic.
+            write(cap / "stale.bin", "DATA");
+            int i = 0;
+            for (auto flag : {R"("success":false)", R"("success":0)", R"("withheld":{})",
+                              R"("waveform":"110D","eom":0)", R"("waveform":"110B-AppC","eom":false)",
+                              R"("waveform":"110D")", R"("waveform":"110B-AppC","eom":1,"complete":false)",
+                              R"("modem_verdict":"no-eom")", R"("result":"content wrong")",
+                              R"("sha256":false)", R"("payload_bytes":"bad")"})
+                write(cap / ("refused" + std::to_string(++i) + ".modems.json"),
+                      std::string(R"({"verdicts":[{"payload_file":"stale.bin",)") + flag + "}]}");
+            write(cap / "link.bin", "\x90\xeb" "DATA");
+            write(cap / "link.modems.json", listing("link.bin", "\x90\xeb" "DATA"));
+            // Valid Link DATA-ONLY D_PDU (SAP 13), with modem padding.
+            // Header CRC remains valid even when the final segment CRC fails.
+            const char encoded[] = "\x90\xeb\x00\x00\x01\x29\x32\xe0\x37\x00\x06\x16\x00\x00\xdd\x80\x01"
+                                   "PNA1 MSG DPDU-0 FARSTN AAA R 4 9E9B 1FA36B20\nDATA\x04\x78\xab\xd3\x9d";
+            std::string padded = std::string(1, '\0') + std::string(encoded, sizeof(encoded) - 1);
+            for (int j = 0; j < 2; ++j) {
+                auto stem = "padded" + std::to_string(j);
+                auto file = stem + ".m110a.1.bin";
+                write(cap / file, padded);
+                write(cap / (stem + ".modems.json"), listing(file, padded));
+                padded.back() ^= 1;
+            }
+            // Every entry below has matching bytes and digest. Explicit
+            // refusals and missing modern fields must prevent admission.
+            write(cap / "stale.appc.1.bin", "DATA");
+            for (auto fields : {R"("waveform":"110A","success":1,"result":"no decode")",
+                                R"("waveform":"110A","success":1,"content":{"verdict":"content wrong"})",
+                                R"("waveform":"110A","success":1,"result":"real","content":{"verdict":"UNVERIFIED"})",
+                                R"("waveform":"110A","success":1,"content":false)",
+                                R"("waveform":"110A","result":"real")",
+                                R"("success":1,"eom":0)", R"("waveform":"","success":1,"eom":0)",
+                                R"("waveform":"UNKNOWN","success":1,"eom":0)",
+                                R"("waveform":"110B-AppC","success":1,"eom":0)",
+                                R"("waveform":"110D","success":1,"complete":false,"eom":1)"})
+                write(cap / ("invalid" + std::to_string(++i) + ".modems.json"),
+                      std::string(R"({"verdicts":[{"payload_file":"stale.appc.1.bin","payload_bytes":4,"sha256":")") +
+                      sha256_hex("DATA") + "\"," + fields + "}]}");
+            write(cap / "history.modems.json", "{\"archive_only\":true," + listing("stale.bin", "DATA").substr(1));
+
             // Wrong digest: never delivered, given up after settle_ms.
             write(cap / "b.m110a.0.bin", "BAD");
             write(cap / "b.modems.json", listing("b.m110a.0.bin", "BAD", false));
@@ -147,6 +188,14 @@ int main() {
                       rx.decodes[0].source == "a.m110a.0.bin" && rx.decodes[0].waveform == "110A" &&
                       rx.decodes[0].sha256 == sha256_hex("HELLO"));
             }
+            // A valid 110A prefix can contain incidental interior sync.
+            std::string ok = "partial \x90\xeb ordinary bytes";
+            write(cap / "partial.m110a.1.bin", ok);
+            write(cap / "partial.modems.json",
+                  std::string(R"({"verdicts":[{"payload_file":"partial.m110a.1.bin","waveform":"110A","success":1,)")
+                  + R"("eom":0,"result":"UNVERIFIED","payload_bytes":)" + std::to_string(ok.size())
+                  + ",\"sha256\":\"" + sha256_hex(ok) + "\"}]}");
+            CHECK(wait_for([&] { return rx.text() == "HELLO" + ok; }, 2000));
             m.stop();
         }
         // A restart does not feed handled bursts again.

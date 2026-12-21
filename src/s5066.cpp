@@ -155,10 +155,11 @@ bool parse(const std::string& p, Prim& o) {
         size_t size = get16(p, 11);
         size_t at = 13;
         // Some nodes put two block counts before the data (Wireshark notes
-        // Rockwell Collins v2.1 and earlier). Skip them when the length says so.
-        if (n == at + size + 4) at += 4;
-        if (o.tx_mode == 3) return false;  // non-ARQ with errors: we never ask for it
-        if (n < at + size) return false;
+        // Rockwell Collins v2.1 and earlier). For the two supported modes
+        // there can be no error blocks. Reject any other unexplained bytes.
+        if (n == at + size + 4 && get16(p, at) == 0 && get16(p, at + 2) == 0) at += 4;
+        if (o.tx_mode != kArq && o.tx_mode != kNonArqBroadcast) return false;
+        if (n != at + size) return false;
         o.data = p.substr(at, size);
         return true;
     }

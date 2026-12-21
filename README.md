@@ -18,6 +18,35 @@ For the assembled appliance, use the [Phase 9 verifier](https://github.com/Alex-
 
 Only the zero-airtime practice pair enables `CoreConfig::instant_loopback`. Queue changes and pending ACKs wake the existing scheduler. It still checks precedence, radio silence and turnaround gaps. Timed work retains a 100 ms idle check. Controller and rate-limited links retain their original cadence.
 
+## Controller reception and recovery
+
+[Receiver audit #12](https://github.com/Alex-Pennington/mARScom/issues/12) reproduced six failed checks when scanner files and live indications met in the same core. Retries, delayed files and restarts can present identical bytes. A hash cannot tell a scanner retry from a genuine retransmission that needs another ACK.
+
+| Input | Admission and effects |
+|---|---|
+| [Live SIS](host/receive.inc) | The socket supplies the service. An exact live copy can release a recovery. Finish processing ACKs and receipts in a burst before a peer hearing requeues unacknowledged traffic. Each genuine live repeat can receive its own frame or CP response. |
+| [Capture listing](src/greybeard_modem.cpp) with SIS | Keep a missing message, decode and reception evidence. Hold replies, remote ACK or receipt settlement, peer retries, routing and BBS actions. Replaying the listing after live delivery cannot demote the message or reset the air-gap timer. |
+| Standalone link | Keep its existing authority, including ACKs on a link without a configured receive service. |
+| Historical work | Keep outside watched capture folders. Explicit archive/recording markers are refused. A legacy files-only listing without a marker cannot establish provenance. |
+
+[Message matching](host/delivery.inc) uses the ID, direction, source, destination, precedence, stored body, state and service. A live indication can fill a missing service. It cannot reassign a named service. For identical addressed receipt text heard on two services, only the live service can match its own outbound traffic. A conflicting body cannot authorize the saved row. The application [store](src/store.cpp) persists `scanner_only` at insert and commits its release with the event that wakes the [BBS](host/forwarding.inc). The BBS checks eligibility before its durable claim, so restart and event replay cannot turn a recovery into a command. Old rows retain their prior eligibility because a decode digest cannot establish origin.
+
+The [Link server](https://github.com/Alex-Pennington/mARScom-link) and [Station](https://github.com/Alex-Pennington/mARScom-station/pull/45) handle radio-to-SIS admission. The supported A.2.2.21 modes use 13 bytes in a 65535-byte primitive. The resulting 65522-byte limit is an encoding boundary. Legacy servers still restrict indications to 2048 bytes. No partial indication is substituted.
+
+### STANAG 5066 boundary
+
+These are the public v1.2 annexes used by the SIS adapter.
+
+* [A.2.1.3(4–7)](http://www.n2ckh.com/MARS_ALE_FORUM/S5066AnnexA_v1_2.pdf#page=7) sets 2048 bytes for a general-purpose request MTU. Radio U_PDUs must “be delivered to clients regardless of size”. [A.2.1.9(1,3)](http://www.n2ckh.com/MARS_ALE_FORUM/S5066AnnexA_v1_2.pdf#page=13) uses `S_UNIDATA_INDICATION` “to deliver a received U_PDU to the client” on the destination SAP. See also [A.3.2.4(23)](http://www.n2ckh.com/MARS_ALE_FORUM/S5066AnnexA_v1_2.pdf#page=72). [A.2.1.7(2)](http://www.n2ckh.com/MARS_ALE_FORUM/S5066AnnexA_v1_2.pdf#page=10) specifies request confirmation “only if the client has requested Data Delivery Confirmation”.
+* [B.2(4)](http://www.n2ckh.com/MARS_ALE_FORUM/S5066AnnexB_v1_2.pdf#page=2) and [B.3, Protocol for Exchanging Data C_PDUs (2)](http://www.n2ckh.com/MARS_ALE_FORUM/S5066AnnexB_v1_2.pdf#page=17) assign validity checks and removal of the C_PCI to CAS, which must “deliver the enveloped S_PDU” to SIS.
+* [C.4.1(9,14)](http://www.n2ckh.com/MARS_ALE_FORUM/S5066AnnexC_v1_2.pdf#page=43) uses sequence and boundary fields for ARQ reassembly. [C.4.2(9,10)](http://www.n2ckh.com/MARS_ALE_FORUM/S5066AnnexC_v1_2.pdf#page=45) uses the non-ARQ C_PDU ID, offsets and sizes, requiring intact segments for error-free delivery. [C.6.2(l,n)](http://www.n2ckh.com/MARS_ALE_FORUM/S5066AnnexC_v1_2.pdf#page=70) handles retransmitted copies and says D_PDUs with TX FSN outside the 128-frame maximum window shall “not be accepted or acknowledged”. [C.3.4(5–7)](http://www.n2ckh.com/MARS_ALE_FORUM/S5066AnnexC_v1_2.pdf#page=20) relates selective ACKs to sequence numbers and segment CRC, with a DROP exception.
+
+No cited clause creates another SIS delivery from a scanner listing or specifies application PNA1, CP, BBS or QSL behavior. Live-only authority is the mARScom engineering decision. The controller's bare-burst indication is a local convention. Link acknowledgements remain with the node.
+
+### Regression coverage
+
+Build with the matching [Apps template](https://github.com/Alex-Pennington/mARScom-apps/pull/14) and Contracts. [Controller tests](tests/test_sis_controller.cpp) exercise delivery order, fallback/retry behavior alongside [listing tests](tests/test_greybeard.cpp), restart, machine and QSL effects, contested service or body, held text, damaged copies and true live repeats. [Standalone tests](tests/test_network.cpp) force a release-event failure and verify rollback through a second SQLite connection. The original scanner-only machine bypass made one SAP 14 request for each of ACP 127, bare VER and framed VER. Each recovery must now generate zero, followed by a single automatic BBS action after an eligible live indication.
+
 ## Ownership and test map
 
 | Question | Implementation | Checks |

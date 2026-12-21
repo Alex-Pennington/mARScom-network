@@ -451,7 +451,7 @@ private:
                       const SendOpts& options, const std::function<std::string()>& render);
     void loop();
     void wake_loopback_locked();  // caller holds mu_
-    void handle_rx(const std::string& bytes);
+    void handle_rx(const std::string& bytes, bool from_sis = false);
     void decode_in(const ModemDecode& d);
     // link = controller: one S_UNIDATA_INDICATION, one decoded bare 110A burst
     // (docs/api.md, Keying). Read as a capture's decode is: decode_in, then
@@ -488,16 +488,25 @@ private:
     void release_due_parts();  // caller holds mu_
     void read_codress(const std::string& id, const std::string& body);  // caller holds mu_
     // caller holds mu_ for these:
-    void heard(const std::string& src);
+    struct Hearings {
+        std::vector<std::string> peers;
+        // A negative answer cannot itself restart the retry budget it used.
+        std::set<std::string> nacked;
+    };
+    void heard(const std::string& src, const std::set<std::string>& nacked);
     // The station controller (or gale-key) keys every send, and this one is the
     // operator's own (no standing mode): only his y keys it, so the core never
     // writes it again by itself. Caller holds mu_.
     bool waits_for_y(const std::string& id);
     void no_ack(const Message& m, const std::string& why);
-    void loose_in(const std::string& bytes);
-    void cut_loose(bool flush);
-    void plain_unit(const std::string& unit, bool complete);
-    void plain_chat(const std::string& text);
+    void loose_in(const std::string& bytes, Hearings& hearings);
+    void flush_loose();
+    void cut_loose(bool flush, Hearings& hearings);
+    void plain_unit(const std::string& unit, bool complete, Hearings& hearings);
+    void plain_chat(const std::string& text, Hearings& hearings);
+    // Caller holds mu_ and has a duplicate from a live source.
+    bool live_copy(const std::string& id, const std::string& src, const std::string& dst, char prec,
+                   const std::string& body, const std::string& state);
     // A QSL receipt received (row rid): matched to the message of ours it answers.
     void receipt_in(const std::string& rid, const std::string& text);
     bool for_us(const std::string& call) const;
@@ -583,6 +592,7 @@ private:
     // The service of the bare text held in loose_: a capture of another
     // service flushes it first, so two captures' text is never mixed.
     std::string loose_service_;
+    bool loose_passive_ = false;  // held text came from a scanner alongside a live SIS controller
     std::shared_ptr<keys::Keyring> keys_;
     void tie_cipher();
     mutable std::mutex cipher_mu_;

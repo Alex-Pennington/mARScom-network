@@ -455,9 +455,11 @@ struct FakeController {
     // on `sap` for `service`. False when there is none.
     bool indicate(const std::string& service, uint8_t sap, const std::string& bytes) {
         std::lock_guard<std::mutex> g(mu);
-        for (auto& c : sis_conns)
-            if (c.service == service && c.sap == sap)
-                return ::send(c.fd, bytes.data(), bytes.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(bytes.size());
+        // The fake retains its descriptors until stop(). After restarting
+        // a Core, deliver to the newest binding instead of the closed peer.
+        for (auto c = sis_conns.rbegin(); c != sis_conns.rend(); ++c)
+            if (c->service == service && c->sap == sap)
+                return ::send(c->fd, bytes.data(), bytes.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(bytes.size());
         return false;
     }
     size_t bind_count() {
@@ -573,11 +575,332 @@ struct Station {
     }
 };
 
+// Controller-mode capture admission. Use the production BBS event pump,
+// including its independent SQLite reader, with only the controller faked.
+static void capture_admission(const fs::path& base) {
+    const std::string plain = "VZCZC\r\nRR AAA DE FARSTN #0033 3280320\r\nBT\r\nUNCLAS\r\nCAPTURE THEN SIS\r\nBT\r\nNNNN\r\n";
+    const std::string command = "AAA-CM DE FARSTN // VER // 1737Z K";
+    auto frame = [](const std::string& id, const std::string& body, bool ack = false) {
+        Frame f;
+        f.type = ack ? FrameType::Ack : FrameType::Msg;
+        f.id = id;
+        f.src = "FARSTN";
+        f.dst = "AAA";
+        f.prec = 'R';
+        f.body = body;
+        return encode(f);
+    };
+    auto capture = [](Station& s, const std::string& name, const std::string& data, bool service = true) {
+        const fs::path cap(s.gc.captures_dir);
+        const auto bin = name + ".m110d.1.bin";
+        std::ofstream(cap / bin, std::ios::binary) << data;
+        std::ofstream(cap / (name + ".modems.json"))
+            << (service ? "{\"service\":\"mars\"," : "{")
+            << "\"verdicts\":[{\"waveform\":\"110D\",\"payload_file\":\""
+            << bin << "\",\"payload_bytes\":" << data.size() << ",\"sha256\":\"" << sha256_hex(data)
+            << "\",\"success\":1,\"eom\":1}]}";
+        CHECK(wait_for([&] {
+            std::ifstream in(s.gc.state_file);
+            for (std::string line; std::getline(in, line);)
+                if (line == name + ".modems.json") return true;
+            return false;
+        }, 3000));
+    };
+    auto bound = [](Station& s) {
+        CHECK(wait_for([&] { return s.link->bound("mars", false) && s.link->bound("mars", true)
+                                    && s.link->bound("amateur", false); }, 5000));
+    };
+    int seq = 0;
+    auto live = [&](FakeController& f, Station& s, const std::string& data, const std::string& svc = "mars") {
+        auto send = [&](const std::string& bytes) {
+            CHECK(f.indicate(svc, 13, s5066::unidata_indication(
+                0, 13, s5066::kBroadcastAddress, s5066::kNonArqBroadcast, 0, 0, bytes)));
+        };
+        send(data);
+        // Wait for the following decode on this socket, including when
+        // the first message was already in the store.
+        const auto tag = "BARRIER " + std::to_string(++seq) + "\n";
+        send(tag);
+        CHECK(wait_for([&] { return s.core->get("DEC-" + sha256_hex(tag).substr(0, 12)).has_value(); }, 3000));
+    };
+    auto machine = [](Station& s, const std::string& mode) {
+        auto& b = bbs::engine(*s.core);
+        CHECK(ok(call(*s.core, {{"cmd", "bbs_set"}, {"machine_mode", "true"}, {"ack_delay_ms", "0"},
+                                {"commands_ct_only", "false"}})));
+        auto prep = parsed(call(*s.core, {{"cmd", "standing_prepare"}, {"mode", mode}, {"service", "mars"}}));
+        CHECK(flag(prep, "ok"));
+        s.now = s.now + 2;
+        auto grant = parsed(call(*s.core, {{"cmd", "key_confirm"}, {"prepare_id", str(prep, "prepare_id")},
+                                           {"confirm", "Y"}}));
+        CHECK(flag(grant, "ok") && flag(grant, "on"));
+        b.pump();
+    };
+    for (const std::string kind : {"frame", "chat", "traffic"}) {
+        const auto home = base / ("machine-" + kind);
+        const auto data = kind == "traffic" ? plain : kind == "chat" ? command + "\n" : frame("CMD-1", command);
+        FakeController f;
+        f.dir = base;
+        f.start({"mars", "amateur"});
+        {
+            Station s(home, base);
+            bound(s);
+            machine(s, kind == "traffic" ? "auto_qsl" : "machine");
+            auto& b = bbs::engine(*s.core);
+            capture(s, "only", data);
+            b.pump();
+            capture(s, "retry", data);
+            b.pump();
+            CHECK(b.auto_sent_last_hour() == 0 && f.count_reqs() == 0 && s.core->status().acks_waiting == 0);
+            if (kind == "frame") {
+                // Neither another service nor another body may release the stored command.
+                live(f, s, data, "amateur");
+                live(f, s, frame("CMD-1", "CONFLICT"));
+                b.pump();
+                auto row = s.core->get("CMD-1");
+                CHECK(row && row->scanner_only && row->body == command);
+                CHECK(b.auto_sent_last_hour() == 0 && f.count_reqs() == 0 && s.core->status().acks_waiting == 0);
+            }
+        }
+        {
+            Station s(home, base);
+            bound(s);
+            // A standing grant is deliberately process-local. Re-arm it
+            // before replaying any events, just as on a fresh start.
+            machine(s, kind == "traffic" ? "auto_qsl" : "machine");
+            auto& b = bbs::engine(*s.core);
+            CHECK(b.auto_sent_last_hour() == 0 && f.count_reqs() == 0);
+            live(f, s, data);
+            b.pump();
+            CHECK(wait_for([&] { return f.count_reqs() >= 1; }, 5000));
+            CHECK(b.auto_sent_last_hour() == 1);
+            if (f.count_reqs()) CHECK(f.req(0).sap == 14 && f.req(0).service == "mars");
+            capture(s, "late", data);
+            live(f, s, data);
+            b.pump();
+            CHECK(b.auto_sent_last_hour() == 1);
+        }
+        f.stop();
+    }
+
+    FakeController f;
+    f.dir = base;
+    f.start({"mars", "amateur"});
+    {
+        Station s(base / "cuts", base);
+        bound(s);
+        s.core->set_emcon(true);
+        const std::string broken = "chat|TST|AAA DE FARSTN // INCOMPLETE";
+        for (int i = 0; i < 3; ++i) {
+            const std::string n = std::to_string(i);
+            capture(s, "broken" + n, broken);
+            live(f, s, frame("OK-" + n, "FOLLOWING"));
+            CHECK(s.state("OK-" + n) == "received");
+            CHECK(s.core->status().acks_waiting == i + 1);
+        }
+        int garbled = 0;
+        for (const auto& m : s.core->list(100))
+            if (m.state == "garbled" && m.body == broken) ++garbled;
+        CHECK(garbled == 1);
+        // Two real live truncations must both get NACKs. Switching to the
+        // capture flushes held live text without joining the sources.
+        for (int i = 0; i < 2; ++i) {
+            live(f, s, broken);
+            capture(s, "flush" + std::to_string(i), "NOISE\n");
+            CHECK(s.core->status().acks_waiting == 4 + i);
+        }
+        CHECK(f.count_reqs() == 0);
+    }
+    {
+        // A listing without a usable label has no service. Only the exact
+        // live copy supplies it, for both a PNA1 frame and CP chat.
+        Station s(base / "no-service", base);
+        bound(s);
+        s.core->set_emcon(true);
+        const auto data = frame("EMPTY-SVC", "KNOWN");
+        const std::string chat = "chat|NOCHANNEL|AAA DE FARSTN // HOW COPY // K 24-0202Z";
+        capture(s, "pna", data, false);
+        capture(s, "cp", chat, false);
+        live(f, s, frame("EMPTY-SVC", "OTHER"));
+        for (const char* id : {"EMPTY-SVC", "CHAT-NOCHANNEL"}) {
+            auto row = s.core->get(id);
+            CHECK(row && row->scanner_only && row->world.empty());
+        }
+        CHECK(s.core->status().acks_waiting == 0);
+        for (int i = 1; i <= 2; ++i) {
+            live(f, s, data);
+            live(f, s, chat);
+            CHECK(s.core->status().acks_waiting == 2 * i);
+        }
+        for (const char* id : {"EMPTY-SVC", "CHAT-NOCHANNEL"}) {
+            auto row = s.core->get(id);
+            CHECK(row && !row->scanner_only && row->world == "mars");
+        }
+        CHECK(f.count_reqs() == 0);
+    }
+    {
+        Station s(base / "corrupt", base);
+        bound(s);
+        s.core->set_emcon(true);
+        auto damaged = frame("BAD", "DAMAGED BODY");
+        damaged[damaged.size() - 4] ^= 1;
+        const auto mixed = damaged + damaged + frame("GOOD", "INTACT BODY");
+        capture(s, "both", mixed);
+        auto row = s.core->get("GOOD");
+        CHECK(row && row->scanner_only && !s.core->get("BAD"));
+        CHECK(s.core->status().acks_waiting == 0);
+        for (int i = 1; i <= 2; ++i) {
+            live(f, s, mixed);
+            row = s.core->get("GOOD");
+            CHECK(row && !row->scanner_only && row->body == "INTACT BODY");
+            CHECK(s.core->status().acks_waiting == i);
+        }
+        CHECK(f.count_reqs() == 0);
+    }
+    // ACK and CP settlement is bound to the send service. Preserve a delayed
+    // QSL's completed-send evidence until receipt_in has matched it.
+    auto seed = [](const fs::path& home, const std::string& id, const std::string& body, const std::string& state) {
+        fs::create_directories(home);
+        Store db((home / "AAA.db").string());
+        Message m;
+        m.direction = "out";
+        m.id = id;
+        m.body = body;
+        m.src = "AAA";
+        m.dst = "FARSTN";
+        m.state = state;
+        m.world = "mars";
+        m.created_at = m.updated_at = now_utc();
+        db.insert(m);
+        db.mark_sent(id, 0);
+        db.set_state(id, state);
+        db.set_key_mode(id, "machine");
+    };
+    const std::string outgoing = "VZCZC\r\nRR FARSTN DE AAA #0041 3331200\r\nR 291200Z NOV 2099\r\n"
+                                 "FM AAA\r\nTO FARSTN\r\nBT\r\nUNCLAS\r\nWANTS A RECEIPT\r\nBT\r\nNNNN\r\n";
+    const std::string receipt = "AAA-CM DE FARSTN-CM//QSL _R_AAA #0041 3331200/FARSTN  //1200K";
+    for (const std::string order : {"scanner", "live", "mixed"}) {
+        const auto home = base / ("settle-" + order);
+        seed(home, "AAA-F", "RETRY", "sent");
+        seed(home, "AAA-C", "chat|OUTID|HELLO", "sent");
+        seed(home, "AAA-Q", outgoing, "unacked");
+        Station s(home, base);
+        bound(s);
+        s.core->set_emcon(true);
+        const auto ack = frame("AAA-F", "", true);
+        const std::string cp = "ack|OUTID\n";
+        const auto rec = frame("FARSTN-REC", receipt);
+        if (order != "live") {
+            capture(s, "ack", ack);
+            capture(s, "cp", cp);
+            capture(s, "qsl", rec);
+        }
+        auto pending = [&] {
+            CHECK(s.state("AAA-F") == "sent" && s.state("AAA-C") == "sent");
+            CHECK(s.state("AAA-Q") == "unacked" && !s.core->out_receipt("AAA-Q"));
+        };
+        pending();
+        for (const auto& data : {ack, cp, rec}) live(f, s, data, "amateur");
+        pending();
+        // The first hearing in a mixed burst must not reset sends before
+        // the receipt later in the same burst has been processed.
+        if (order == "mixed")
+            live(f, s, "AAA DE FARSTN // FIRST // 1737Z K\n" + frame("BEFORE", "MSG") + ack + rec);
+        else
+            live(f, s, rec);
+        auto r = s.core->out_receipt("AAA-Q");
+        CHECK(r && r->receipt_id == "FARSTN-REC" && r->by == "FARSTN");
+        live(f, s, ack);
+        live(f, s, cp);
+        CHECK(s.state("AAA-F") == "acked" && s.state("AAA-C") == "acked");
+        CHECK(f.count_reqs() == 0);
+    }
+    for (const std::string tail : {"cp", "qsl", "qsl-first", "text-cp", "text-qsl"}) {
+        const auto home = base / ("tail-" + tail);
+        const bool chat = tail == "cp" || tail == "text-cp";
+        seed(home, "AAA-T", chat ? "chat|OUTID|HELLO" : outgoing, "unacked");
+        Station s(home, base);
+        bound(s);
+        s.core->set_emcon(true);
+        const auto msg = tail.rfind("text-", 0) == 0 ? "AAA DE FARSTN // FIRST // 1737Z K\n" : frame("FIRST", "MSG");
+        const auto text = chat ? "ack|OUTID" : receipt;
+        live(f, s, tail == "qsl-first" ? text + msg : msg + text);
+        auto row = s.core->get("AAA-T");
+        CHECK(row && row->sends == 1);
+        if (chat) CHECK(s.state("AAA-T") == "acked");
+        else CHECK(s.core->out_receipt("AAA-T").has_value());
+        CHECK(f.count_reqs() == 0);
+    }
+    {
+        const auto home = base / "exhausted";
+        seed(home, "AAA-N", "chat|OUTID|HELLO", "sent");
+        {
+            Store db((home / "AAA.db").string());
+            db.mark_sent("AAA-N", 0);
+            db.mark_sent("AAA-N", 0);
+            db.set_state("AAA-N", "sent");
+        }
+        Station s(home, base);
+        bound(s);
+        s.core->set_emcon(true);
+        capture(s, "negative", "nack|OUTID\n");
+        CHECK(s.state("AAA-N") == "sent");
+        for (int i = 0; i < 2; ++i) {
+            live(f, s, "nack|OUTID\n");
+            auto row = s.core->get("AAA-N");
+            CHECK(row && row->state == "unacked" && row->sends == 3);
+        }
+        live(f, s, frame("LATER", "HEARD AGAIN"));
+        CHECK(s.state("AAA-N") == "queued");
+        CHECK(f.count_reqs() == 0);
+    }
+    {
+        const auto home = base / "heard";
+        seed(home, "AAA-R", "RETRY", "unacked");
+        Station s(home, base);
+        bound(s);
+        s.core->set_emcon(true);
+        capture(s, "traffic", plain);
+        CHECK(s.state("AAA-R") == "unacked");
+        live(f, s, plain);
+        CHECK(s.state("AAA-R") == "queued");
+        CHECK(f.count_reqs() == 0);
+    }
+    {
+        // A QSL against a real BBS list has effects even under EMCON.
+        Station s(base / "list", base);
+        bound(s);
+        auto& b = bbs::engine(*s.core);
+        CHECK(ok(call(*s.core, {{"cmd", "bbs_set"}, {"ack", "off"}})));
+        machine(s, "machine");
+        live(f, s, "VZCZC\r\nRR FARSTN AAA DE SECOND #0033 3280320\r\nBT\r\nUNCLAS\r\nTEST STORED\r\nBT\r\nNNNN\r\n");
+        b.pump();
+        std::string id;
+        for (const auto& m : s.core->list(100))
+            if (m.id.rfind("PLAIN-", 0) == 0 && has(m.body, "TEST STORED")) id = m.id;
+        CHECK(!id.empty());
+        live(f, s, "AAA-CM DE FARSTN // QRU U,A // 1737Z K\n");
+        b.pump();
+        CHECK(wait_for([&] { return f.count_reqs() == 1; }, 3000));
+        s.core->set_emcon(true);
+        const std::string qsl = "AAA-CM DE FARSTN // QSL 1 // 1738Z K\n";
+        capture(s, "qsl", qsl);
+        b.pump();
+        CHECK(b.qsl_of(id).empty());
+        live(f, s, qsl);
+        b.pump();
+        CHECK(b.qsl_of(id) == std::vector<std::string>{"FARSTN"});
+        CHECK(f.count_reqs() == 1);
+    }
+    f.stop();
+}
+
 int main() {
     // A short directory: a Unix socket path holds at most 107 bytes.
     const fs::path base = fs::temp_directory_path() / ("sis" + std::to_string(::getpid()));
     fs::remove_all(base);
     fs::create_directories(base);
+
+    capture_admission(base);
 
     // ---- the codec against Annex A v1.2, worked by hand from its figures
     {
@@ -1730,6 +2053,95 @@ int main() {
         f.stop();
     }
 
+    // The same PNA frame can arrive on SIS and in a scanner listing in either
+    // order. Hold answers under EMCON so we count attempts without any send.
+    {
+        FakeController f;
+        f.dir = base;
+        f.start({"mars", "amateur"});
+        const auto home = base / "RX-BOTH";
+        auto s = std::make_unique<Station>(home, base);
+        s->core->set_emcon(true);
+        CHECK(wait_for([&] { return s->link->bound("mars", false); }, 5000));
+        auto frame = [](std::string id) {
+            Frame x;
+            x.type = FrameType::Msg;
+            x.id = id;
+            x.src = "FARSTN";
+            x.dst = "AAA";
+            x.prec = 'R';
+            x.body = "RX " + id;
+            return encode(x);
+        };
+        auto live = [&](const std::string& data, int count) {
+            auto ind = s5066::unidata_indication(0, 13, s5066::kBroadcastAddress,
+                                                  s5066::kNonArqBroadcast, 0, 0, data);
+            CHECK(f.indicate("mars", 13, ind));
+            CHECK(wait_for([&] { return s->core->status().acks_waiting >= count; }, 3000));
+            CHECK(s->core->status().acks_waiting == count);
+        };
+        auto capture = [&](const std::string& name, const std::string& data, bool archive = false) {
+            const fs::path cap(s->gc.captures_dir);
+            const auto bin = name + ".m110d.1.bin";
+            std::ofstream(cap / bin, std::ios::binary) << data;
+            {
+                std::ofstream o(cap / (name + ".modems.json"));
+                if (archive) o << "{\"recording\":\"rec/2000-01-01/archive.flac\",";
+                else o << "{";
+                o << "\"service\":\"mars\",\"verdicts\":[{\"waveform\":\"110D\",\"payload_file\":\""
+                  << bin << "\",\"payload_bytes\":" << data.size() << ",\"sha256\":\"" << sha256_hex(data)
+                  << "\",\"success\":1,\"eom\":1}]}";
+            }
+            CHECK(wait_for([&] {
+                std::ifstream in(s->gc.state_file);
+                for (std::string line; std::getline(in, line);)
+                    if (line == name + ".modems.json") return true;
+                return false;
+            }, 3000));
+        };
+        auto rows = [&](const std::string& id) {
+            const auto dec = "DEC-" + sha256_hex(frame(id)).substr(0, 12);
+            int messages = 0, decodes = 0;
+            for (const auto& row : s->core->list(100)) {
+                if (row.id == id) ++messages;
+                if (row.id == dec) ++decodes;
+            }
+            CHECK(messages == 1 && decodes == 1);
+            CHECK(!s->core->receipt_for(id));
+        };
+        live(frame("LIVE-FIRST"), 1);
+        capture("late", frame("LIVE-FIRST"));
+        capture("retry", frame("LIVE-FIRST"));
+        rows("LIVE-FIRST");
+        CHECK(s->core->status().acks_waiting == 1);
+        capture("early", frame("CAP-FIRST"));
+        rows("CAP-FIRST");
+        live(frame("CAP-FIRST"), 2);
+        rows("CAP-FIRST");
+        // A genuine live repeat still needs an ACK.
+        live(frame("LIVE-FIRST"), 3);
+        rows("LIVE-FIRST");
+        const std::string chat = "chat|FARSTN24020200555|AAA DE FARSTN // \r\n\r\nHOW COPY\r\n\r\n // K 24-0202Z";
+        capture("chat-first", chat);
+        CHECK(s->core->status().acks_waiting == 3);
+        live(chat, 4);
+        capture("chat-again", chat);
+        CHECK(s->core->get("CHAT-FARSTN24020200555").has_value());
+        capture("misplaced", frame("ARCHIVE"), true);
+        CHECK(!s->core->get("ARCHIVE"));
+        CHECK(s->core->status().acks_waiting == 4);
+        CHECK(f.count_reqs() == 0);
+        s.reset();
+        s = std::make_unique<Station>(home, base);
+        CHECK(s->core->emcon());
+        capture("after-restart", frame("LIVE-FIRST"));
+        rows("LIVE-FIRST");
+        CHECK(s->core->status().acks_waiting == 0);
+        CHECK(f.count_reqs() == 0);
+        s.reset();
+        f.stop();
+    }
+
     // ---- each decode is a whole burst: a frame cut short at its end (the scanner caught only part
     //      of it) is dropped there, and never swallows the next decode's bytes. A complete receipt
     //      over SIS after it, or a complete frame in the next capture, is still read.
@@ -1790,6 +2202,12 @@ int main() {
         CHECK(wait_for([&] { return read_listing("20991231T004000Z_net-1"); }, 5000));
         const std::string rcpt =
             frame("FARSTN-QSL-0041", "FARSTN", "AAA", "AAA-CM DE FARSTN-CM//QSL _R_AAA #0041 3331200/FARSTN  //1200K");
+        // Recovery records the frame and DEC evidence without settling the
+        // outgoing send. Its live receipt is authoritative even when second.
+        listing("scan-rcpt", rcpt);
+        CHECK(wait_for([&] { return read_listing("scan-rcpt"); }, 5000));
+        CHECK(s.core->get("FARSTN-QSL-0041") && s.core->get(dec_id(rcpt)));
+        CHECK(!s.core->out_receipt(out) && !s.core->receipt_for("FARSTN-QSL-0041"));
         CHECK(f.indicate("mars", 13, ind(rcpt)));
         const bool receipted = wait_for([&] { return s.core->out_receipt(out).has_value(); }, 5000);
         CHECK(receipted);
@@ -1797,6 +2215,14 @@ int main() {
             for (auto& ev : s.core->events(0, 5000)) std::cerr << "  " << ev.msg_id << ": " << ev.text << "\n";
         if (auto r = s.core->out_receipt(out)) CHECK(r->by == "FARSTN" && r->receipt_id == "FARSTN-QSL-0041");
         CHECK(s.core->get("FARSTN-QSL-0041").has_value());
+        listing("retry-rcpt", rcpt);
+        CHECK(wait_for([&] { return read_listing("retry-rcpt"); }, 5000));
+        CHECK(s.core->receipt_for("FARSTN-QSL-0041").has_value());
+        int settled = 0;
+        for (const auto& ev : s.core->events(0, 5000))
+            if (ev.msg_id == out && has(ev.text, "receipted by FARSTN at ")) ++settled;
+        CHECK(settled == 1);
+        CHECK(!has(s.events_text(), "the receipt from FARSTN heard again"));
         // The cut is said once, on the truncated burst's own row, and counted.
         bool said = false;
         for (auto& ev : s.core->events(0, 5000))

@@ -53,7 +53,7 @@ bool Engine::send_routed(Routed& rt) {
     bool found = false;
     std::string p, raw, src;
     {
-        Stmt q(db_, "SELECT src, prec, body FROM messages WHERE id = ?");
+        Stmt q(db_, "SELECT src, prec, body FROM messages WHERE id = ? AND scanner_only = 0");
         q.bind(1, rt.msg_id);
         if (q.step()) {
             found = true;
@@ -213,7 +213,10 @@ void Engine::process(const std::string& id, std::set<std::string>& passive) {
     };
     Held h;
     {
-        Stmt q(db_, "SELECT src, dst, prec, body, state, created_at FROM messages WHERE id = ? AND direction = 'in'");
+        // A controller scanner recovery can reach this pump after a restart.
+        // Leave it unclaimed until live SIS releases it with a new event.
+        Stmt q(db_, "SELECT src, dst, prec, body, state, created_at FROM messages"
+                    " WHERE id = ? AND direction = 'in' AND scanner_only = 0");
         q.bind(1, id);
         if (!q.step()) return;
         h.id = id;
