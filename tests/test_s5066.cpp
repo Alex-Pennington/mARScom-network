@@ -266,6 +266,15 @@ int main() {
         std::string old = v[0];
         old.insert(13, std::string(4, '\0'));
         CHECK(s5066::parse(old, p) && p.data == "DATA");
+        CHECK(!s5066::parse(v[0] + "?", p));
+        CHECK(!s5066::parse(v[0] + "tail", p));
+        CHECK(!s5066::parse(v[0].substr(0, v[0].size() - 1), p));
+        old[13] = 1;
+        CHECK(!s5066::parse(old, p));
+        // A.2.1.3(6) delivers radio traffic larger than the request MTU.
+        const std::string large(2049, 'A');
+        auto big = r.feed(s5066::unidata_indication(5, 3, 0x102, s5066::kArq, 3, 1, large));
+        CHECK(big.size() == 1 && s5066::parse(big.front(), p) && p.data == large);
 
         // Rejected: reason in the top nibble.
         v = s5066::Reader().feed(s5066::unidata_rejected(2, 3, 0x102, "ab"));

@@ -48,6 +48,43 @@ int main(int argc, char** argv) {
 
     char dir[] = "queue-XXXXXX";
     if (!mkdtemp(dir)) return 2;
+    // A passive row and the event that wakes the BBS must commit together.
+    {
+        const auto path = std::string(dir) + "/capture.db";
+        Store db(path);
+        Message m;
+        m.id = "SCANNER";
+        m.direction = "in";
+        m.state = "received";
+        m.scanner_only = true;
+        db.insert(m);
+        Store reader(path);
+        sqlite3* control = nullptr;
+        CHECK(sqlite3_open(path.c_str(), &control) == SQLITE_OK);
+        CHECK(sqlite3_exec(control, "CREATE TRIGGER refuse_release BEFORE INSERT ON events"
+                                    " BEGIN SELECT RAISE(ABORT, 'test failure'); END", nullptr, nullptr, nullptr) == SQLITE_OK);
+        bool failed = false;
+        try {
+            db.confirm_live(m.id, "mars");
+        } catch (const std::exception&) { failed = true; }
+        auto before = reader.get(m.id);
+        CHECK(failed && before && before->scanner_only && before->world.empty());
+        CHECK(reader.events(0, 10).empty());
+        CHECK(sqlite3_exec(control, "DROP TRIGGER refuse_release", nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(control);
+        CHECK(db.confirm_live(m.id, "mars"));
+        CHECK(!db.confirm_live(m.id, "mars"));
+        auto after = reader.get(m.id);
+        CHECK(after && !after->scanner_only && after->world == "mars");
+        CHECK(reader.events(0, 10).size() == 1);
+        m.id = "NAMED";
+        m.world = "amateur";
+        db.insert(m);
+        CHECK(!db.confirm_live(m.id, "mars"));
+        auto other = reader.get(m.id);
+        CHECK(other && other->scanner_only && other->world == "amateur");
+        CHECK(reader.events(0, 10).size() == 1);
+    }
     auto db = std::string(dir) + "/queue.db";
     {
         Store q(db);

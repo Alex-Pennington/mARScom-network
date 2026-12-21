@@ -21,7 +21,7 @@ namespace {
 
 
 constexpr const char* kCols =
-    "id, direction, src, dst, prec, body, state, attempts, created_at, updated_at, next_try_at, last_error, sends, world, want_channel, link, resend_of, payload_mode, transport";
+    "id, direction, src, dst, prec, body, state, attempts, created_at, updated_at, next_try_at, last_error, sends, world, want_channel, link, resend_of, payload_mode, transport, scanner_only";
 
 Message row(Stmt& s) {
     Message m;
@@ -47,6 +47,7 @@ Message row(Stmt& s) {
     m.resend_of = s.text(16);
     m.payload_mode = s.text(17);
     m.transport = s.text(18);
+    m.scanner_only = s.i64(19) != 0;
     return m;
 }
 
@@ -151,6 +152,15 @@ Store::Store(const std::string& path, bool durable) {
         "CREATE TABLE IF NOT EXISTS cards (station TEXT PRIMARY KEY, card TEXT NOT NULL, fingerprint TEXT NOT NULL,"
         " verified INTEGER NOT NULL DEFAULT 0, added INTEGER NOT NULL, source TEXT NOT NULL DEFAULT '',"
         " keymaster INTEGER NOT NULL DEFAULT 0)");
+    // Existing inbox rows predate source tracking. Preserve their behavior.
+    // Neither the first reception report nor DEC history establishes authority.
+    {
+        bool has = false;
+        Stmt t(db_, "PRAGMA table_info(messages)");
+        while (t.step())
+            if (t.text(1) == "scanner_only") has = true;
+        if (!has) exec("ALTER TABLE messages ADD COLUMN scanner_only INTEGER NOT NULL DEFAULT 0");
+    }
     // Databases made before keymasters were marked: add the column.
     {
         bool has = false;
@@ -374,13 +384,30 @@ void Store::atomic(const std::function<void()>& writes) {
 void Store::insert(const Message& m) {
     WriteQueries::Use use(*writes_, writes_->insert, db_,
            "INSERT INTO messages(id, direction, src, dst, prec, body, state, attempts, created_at,"
-           " updated_at, next_try_at, last_error, world, want_channel, link, resend_of, payload_mode, transport) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+           " updated_at, next_try_at, last_error, world, want_channel, link, resend_of, payload_mode, transport,"
+           " scanner_only) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
     auto& s = use.stmt;
     s.bind(1, m.id).bind(2, m.direction).bind(3, m.src).bind(4, m.dst).bind(5, std::string(1, m.prec));
     s.bind_blob(6, m.body).bind(7, m.state).bind(8, static_cast<int64_t>(m.attempts));
     s.bind(9, m.created_at).bind(10, m.updated_at).bind(11, m.next_try_at).bind(12, m.last_error);
     s.bind(13, m.world).bind(14, m.channel).bind(15, m.link).bind(16, m.resend_of).bind(17, m.payload_mode).bind(18, m.transport);
+    s.bind(19, static_cast<int64_t>(m.scanner_only));
     s.step();
+}
+
+bool Store::confirm_live(const std::string& id, const std::string& service) {
+    // The BBS uses an independent reader and an event high-water mark.
+    // Release the row and wake that reader in the same commit. Unlike an
+    // informational log, a failed event must roll the release back.
+    bool released = false;
+    atomic([&] {
+        Stmt s(db_, "UPDATE messages SET scanner_only = 0, world = ? WHERE id = ? AND direction = 'in'"
+                    " AND scanner_only = 1 AND (world = '' OR world = ?)");
+        s.bind(1, service).bind(2, id).bind(3, service).step();
+        released = sqlite3_changes(db_) != 0;
+        if (released) log_event(id, "live SIS confirmed scanner recovery on " + service);
+    });
+    return released;
 }
 
 bool Store::exists(const std::string& id) {
@@ -770,11 +797,11 @@ std::optional<Store::OutReceipt> Store::receipt_for(const std::string& receipt_i
     return OutReceipt{s.text(0), s.text(1), s.text(2), s.i64(3)};
 }
 
-std::optional<Message> Store::out_with_prefix(const std::string& prefix) {
+std::optional<Message> Store::out_with_prefix(const std::string& prefix, const std::string& service) {
     Stmt s(db_, (std::string("SELECT ") + kCols +
-                 " FROM messages WHERE direction = 'out' AND substr(body, 1, ?) = ? ORDER BY rowid DESC LIMIT 1")
+                 " FROM messages WHERE direction = 'out' AND (?1 = '' OR world = ?1) AND substr(body, 1, ?2) = ?3 ORDER BY rowid DESC LIMIT 1")
                     .c_str());
-    s.bind(1, static_cast<int64_t>(prefix.size())).bind_blob(2, prefix);
+    s.bind(1, service).bind(2, static_cast<int64_t>(prefix.size())).bind_blob(3, prefix);
     if (!s.step()) return std::nullopt;
     return row(s);
 }

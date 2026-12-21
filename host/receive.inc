@@ -70,7 +70,7 @@ void Core::handle_rx(const std::string& bytes, bool from_sis) {
     if (!loose_.empty() && (loose_service_ != svc || loose_passive_ != passive)) {
         rx_service_ = loose_service_;
         rx_sha_ = loose_sha_;
-        cut_loose(true);
+        flush_loose();
     }
     loose_passive_ = passive;
     rx_service_ = loose_service_ = svc;
@@ -94,30 +94,45 @@ void Core::handle_rx(const std::string& bytes, bool from_sis) {
             log("DEC-" + sha.substr(0, 12), "the burst ended inside a PNA1 frame: its last " + std::to_string(n) +
                                                 " bytes dropped, not carried into the next decode");
     if (!streaming) damaged = parser_.take_garbled();
+    // One burst can contain loose text and several frames from the
+    // same peer. Process all ACKs and receipts before a hearing can
+    // requeue an unacknowledged send and reset its completed-send count.
+    Hearings hearings;
     for (const Frame& f : damaged) {
         // The header checked, the body didn't: keep what came, ack nothing,
         // so the sender's ack timer sends it again.
         if (!is_own_address(f.dst) && !is_broadcast(f.dst)) continue;
-        if (!passive) heard(f.src);
+        if (!passive) hearings.peers.push_back(f.src);
         if (store_.exists(f.id)) continue;
         const std::string gid = f.id + "-G" + std::to_string(now_utc());
+        // A damaged frame can occur twice in one burst, or on both
+        // inputs in the same second. Do not abort the following frames.
+        if (store_.exists(gid)) continue;
         store_in(gid, f.src, f.dst, f.prec, f.body, "garbled",
                  "garbled copy of " + f.id + " from " + f.src + ": not acked, so it should come again; or ask for a repeat");
         store_.frame_ack(gid, "none", "heard garbled: not acked, so it should come again", true);
     }
-    loose_in(streaming ? outside : parser_.take_loose());
+    loose_in(streaming ? outside : parser_.take_loose(), hearings);
+    // A mixed SIS burst can end in a bare QSL or CP ACK without LF.
+    // Resolve it before any frame in this burst can schedule retries.
+    // This includes a complete chat followed by an unterminated reply.
+    // Keep a lone partial unit and incremental modem input on the quiet timer.
+    if (from_sis && !loose_.empty() && (!frames.empty() || !hearings.peers.empty()))
+        cut_loose(true, hearings);
     for (const Frame& f : frames) {
-        // Any frame from a station puts it on frequency: open nets check it in,
-        // and its unacked traffic goes again.
-        if (!passive) heard(f.src);
         const bool to_all = is_broadcast(f.dst);
         if (!to_all && !is_own_address(f.dst)) {
             if (f.type == FrameType::Msg && !store_.exists(f.id)) {
                 store_in(f.id, f.src, f.dst, f.prec, f.body, "overheard",
                          std::string("overheard ") + prec_name(f.prec) + " from " + f.src + " for " + f.dst);
                 store_.frame_ack(f.id, "none", "overheard: traffic for " + f.dst + " is acked by " + f.dst, true);
-            } else
+            } else {
+                if (passive) continue;
+                if (f.type == FrameType::Msg &&
+                    !live_copy(f.id, f.src, f.dst, f.prec, f.body, "overheard")) continue;
                 log(f.id, "heard traffic for " + f.dst + ", not for us");
+            }
+            if (!passive) hearings.peers.push_back(f.src);
             continue;
         }
         if (to_all && f.type == FrameType::Ack) {
@@ -127,7 +142,7 @@ void Core::handle_rx(const std::string& bytes, bool from_sis) {
         if (f.type == FrameType::Ack) {
             if (passive) continue;  // a historical ACK cannot settle a current send
             auto m = store_.get(f.id);
-            if (m && m->direction == "out" && m->dst == f.src) {
+            if (m && m->direction == "out" && m->dst == f.src && (!sis_link() || m->world == rx_service_)) {
                 if (m->state != "acked" && m->state != "delivered") {
                     // On an instant pair the peer can reply before our TX callback.
                     // Record the first completed send before exposing its ACK so
@@ -146,8 +161,9 @@ void Core::handle_rx(const std::string& bytes, bool from_sis) {
                         log(f.id, "acked by " + f.src);
                     }
                 }
+                hearings.peers.push_back(f.src);
             } else {
-                log(f.id, "ack from " + f.src + " for a message we did not send");
+                log(f.id, "ack from " + f.src + " for a message we did not send on this service");
             }
             continue;
         }
@@ -162,6 +178,7 @@ void Core::handle_rx(const std::string& bytes, bool from_sis) {
         };
         if (duplicate) {
             if (passive) continue;  // preserve the live frame ACK's state
+            if (!live_copy(f.id, f.src, f.dst, f.prec, f.body, "received")) continue;
             log(f.id, to_all ? "heard the broadcast from " + f.src + " again"
                              : "duplicate from " + f.src + ", acking again");
         } else {
@@ -173,6 +190,7 @@ void Core::handle_rx(const std::string& bytes, bool from_sis) {
             m.prec = f.prec;
             m.body = f.body;
             m.state = "received";
+            m.scanner_only = passive;
             m.world = rx_service_;  // the service of the channel it was heard on
             m.created_at = m.updated_at = now_utc();
             const auto event = without_dial_tags(std::string("received ") + prec_name(f.prec) + " from " +
@@ -217,6 +235,7 @@ void Core::handle_rx(const std::string& bytes, bool from_sis) {
         }
         // A QSL receipt in a frame: its body is the chat line (Transport).
         receipt_in(f.id, f.body);
+        hearings.peers.push_back(f.src);
         // Nobody acks a broadcast: every station on the net would answer at once.
         if (cfg_.send_acks && !to_all) {
             Answer a;
@@ -232,4 +251,5 @@ void Core::handle_rx(const std::string& bytes, bool from_sis) {
         }
         if (!new_batch) save_ack();
     }
+    for (const auto& station : hearings.peers) heard(station, hearings.nacked);
 }

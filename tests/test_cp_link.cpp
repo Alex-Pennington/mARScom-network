@@ -533,6 +533,36 @@ static void cp_station(const fs::path& dir) {
     CHECK(wait_for([&] { return m->count() == 7; }));
     CHECK(m->last() == body3);
     m->finish();
+    // The second negative reply exhausts this test's single retry. It
+    // must not count as a new hearing that resets the retry budget.
+    m->rx("nack|" + body3.substr(5, body3.find('|', 5) - 5) + "\r\n");
+    auto exhausted = c->get(id3);
+    CHECK(exhausted && exhausted->state == "unacked" && exhausted->sends == 2);
+    c->stop();
+}
+
+// Standalone links may have no --rx-service. Both ACK forms still work
+// when the outgoing message has a service and the modem has none.
+static void unlabelled_link(const fs::path& dir) {
+    ScriptModem* m = nullptr;
+    auto c = make_core(dir, "NCS-A", m, [](CoreConfig& cfg) {
+        cfg.rx_service.clear();
+        cfg.ack_timeout_s = 600;
+    });
+    std::string err;
+    auto id = c->submit("STA-B", 'P', "TEST ONE", &err, SendOpts::in("mars"));
+    CHECK(wait_for([&] { return m->count() == 1; }));
+    m->finish();
+    m->rx(encode(ack_frame(id, "STA-B", "NCS-A")));
+    CHECK(state_of(*c, id) == "acked");
+    CHECK(ok(api(*c, R"({"cmd":"link_format","station":"STA-C","format":"plain"})")));
+    auto r = api(*c, R"({"cmd":"send_chat","service":"mars","call":"STA-C","station":"NCS-A","text":"TEST TWO","to_station":"STA-C"})");
+    const auto body = str(r, "message");
+    CHECK(ok(r) && body.rfind("chat|", 0) == 0);
+    CHECK(wait_for([&] { return m->count() == 2; }));
+    m->finish();
+    m->rx("ack|" + body.substr(5, body.find('|', 5) - 5) + "\r\n");
+    CHECK(state_of(*c, str(r, "id")) == "acked");
     c->stop();
 }
 
@@ -549,6 +579,7 @@ int main() {
     decoded_burst_after_fragment(dir / "fragment");
     station_formats(dir / "formats");
     cp_station(dir / "cp");
+    unlabelled_link(dir / "unlabelled");
     fs::remove_all(dir);
     return check::report("test_cp_link");
 }

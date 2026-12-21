@@ -185,7 +185,7 @@ std::vector<std::pair<std::string, std::string>> Core::link_formats() {
 
 // ---- receiving: what helps the far station and the operator ----
 
-void Core::heard(const std::string& who) {
+void Core::heard(const std::string& who, const std::set<std::string>& nacked) {
     std::string src = who;
     if (src.size() > 3 && src.compare(src.size() - 3, 3, "-CM") == 0) src.resize(src.size() - 3);
     if (src.empty() || src == cfg_.station || is_broadcast(src)) return;
@@ -218,6 +218,8 @@ void Core::heard(const std::string& who) {
     // service is a crossing, refused, never sent again.
     size_t again = 0;
     for (auto& m : un) {
+        if (sis_link() && m.world != rx_service_) continue;
+        if (nacked.count(m.id)) continue;  // wait for a later, independent hearing
         if (waits_for_y(m.id)) continue;  // the operator's requeue sends it, never the core by itself
         if (store_.out_receipt(m.id)) continue;  // the next hop receipted this copy
         Route rt = route_for(m.world.empty() ? std::string("(none)") : m.world, m.dst, m.channel);
@@ -266,6 +268,32 @@ bool Core::for_us(const std::string& call) const {
                                     call[cfg_.station.size()] == '-');
 }
 
+bool Core::live_copy(const std::string& id, const std::string& src, const std::string& dst, char prec,
+                     const std::string& body, const std::string& state) {
+    if (!sis_link()) return true;
+    // An ID alone can collide across services, senders or text. Never let a
+    // different indication authorize the saved body or settle its receipt.
+    auto m = store_.get(id);
+    if (!m || m->direction != "in" || rx_service_.empty() || m->state != state ||
+        m->src != (src.empty() ? "UNKNOWN" : src) || m->dst != (dst.empty() ? "UNKNOWN" : dst) ||
+        m->prec != prec || m->body != body) {
+        log(id, "live SIS copy conflicts with stored message, no automatic action");
+        return false;
+    }
+    if (m->world != rx_service_ && !(m->scanner_only && m->world.empty())) {
+        // IDs are global. A byte-identical, addressed QSL may have first
+        // arrived on another service. Check this live receipt against
+        // current-service sends only. Never release, answer or re-route the
+        // other service's stored message.
+        log(id, "live SIS copy on another service: checking only for a receipt on " + rx_service_);
+        if (state == "received") receipt_in(id, body);
+        return false;
+    }
+    // A capture without a usable service/label does not name a service.
+    // Only a matching live indication may supply it, in the release commit.
+    return !m->scanner_only || store_.confirm_live(id, rx_service_);
+}
+
 void Core::store_in(const std::string& id, const std::string& src, const std::string& dst, char prec,
                     const std::string& body, const std::string& state, const std::string& what) {
     Message m;
@@ -277,6 +305,7 @@ void Core::store_in(const std::string& id, const std::string& src, const std::st
     m.body = body;
     m.state = state;
     m.world = rx_service_;  // the service of the channel it was heard on ("" not known)
+    m.scanner_only = loose_passive_ && (state == "received" || state == "overheard");
     m.created_at = m.updated_at = now_utc();
     store_.insert(m);
     tie_reception(id);
