@@ -31,6 +31,8 @@ Only the zero-airtime practice pair enables `CoreConfig::instant_loopback`. Queu
 
 [Message matching](host/delivery.inc) uses the ID, direction, source, destination, precedence, stored body, state and service. A live indication can fill a missing service. It cannot reassign a named service. For identical addressed receipt text heard on two services, only the live service can match its own outbound traffic. A conflicting body cannot authorize the saved row. The application [store](src/store.cpp) persists `scanner_only` at insert and commits its release with the event that wakes the [BBS](host/forwarding.inc). The BBS checks eligibility before its durable claim, so restart and event replay cannot turn a recovery into a command. Old rows retain their prior eligibility because a decode digest cannot establish origin.
 
+A live indication's source node goes into the decode record (`ModemDecode::sender`) and a `sender: 5066 node A.B.C.D, over SIS` line in the decode row's events, one per indication. Source address 0 names no node, so a bare burst records none. The node is provenance only: it is not a call, and no automatic action reads it. [test_sis_sender](tests/test_sis_sender.cpp) checks this with the real link, `Core::sis_in` and store.
+
 The [Link server](https://github.com/Alex-Pennington/mARScom-link) and [Station](https://github.com/Alex-Pennington/mARScom-station/pull/45) handle radio-to-SIS admission. The supported A.2.2.21 modes use 13 bytes in a 65535-byte primitive. The resulting 65522-byte limit is an encoding boundary. Legacy servers still restrict indications to 2048 bytes. No partial indication is substituted.
 
 ### STANAG 5066 boundary

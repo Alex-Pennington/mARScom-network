@@ -9,7 +9,16 @@ void Core::sis_in(const SisIndication& in) {
     d.sha256 = sha256_hex(in.data);
     d.service = in.service;
     d.live = true;  // its reception report comes from the controller's status (GaleKey::set_sis_heard)
+    if (in.src != 0) d.sender = s5066::format_address(in.src);  // 0: the controller names no node
     guarded("decode", [&] { decode_in(d); });
+    // Kept in the decode row's events, one line per indication: the same bytes
+    // can come again from another node. Provenance only; nothing acts on it.
+    if (!d.sender.empty())
+        guarded("sender", [&] {
+            std::lock_guard<std::mutex> g(mu_);
+            const std::string id = "DEC-" + d.sha256.substr(0, 12);
+            if (store_.exists(id)) log(id, "sender: 5066 node " + d.sender + ", over SIS");
+        });
     // A complete MELPe container is speech, not a stream of message frames.
     if (melpe_clip_rate(d.bytes).empty())
         guarded("receive", [&] { handle_rx(d.bytes, true); });
