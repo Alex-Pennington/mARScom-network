@@ -50,6 +50,8 @@ std::string third_table(const std::string& name, bool worked) {
     // Start with a serial-modem-only service, without optional modes.
     const auto radio_modes = t.find("\"waveforms\": ");
     t.replace(radio_modes, t.find("\n  },", radio_modes) - radio_modes, R"("waveforms": ["110a"])");
+    // The shipped table sets the optional step0_bench; start without it.
+    t = replace_all(t, "    \"step0_bench\": true,\n", "");
     return test_identity_pattern(test_amateur_key_policy(t));
 }
 

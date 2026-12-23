@@ -35,4 +35,7 @@ if(BUILD_TESTING)
   target_include_directories(test_sis_sender PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/sis_sender")
   target_link_libraries(test_sis_sender PRIVATE network)
   add_test(NAME sis_sender COMMAND test_sis_sender)
+  add_test(NAME amateur_table COMMAND ${CMAKE_COMMAND}
+    -DTABLE=${CMAKE_CURRENT_SOURCE_DIR}/tests/services/amateur.json
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_amateur_table.cmake)
 endif()

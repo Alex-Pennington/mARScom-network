@@ -32,8 +32,8 @@ int main() {
                        R"("waveforms": ["110a"], "payload_modes": ["600S", "75S", "75L", "1200S"], )"
                        R"("voice_modes": ["codec2-700c"])");
     std::string amateur = slurp(test_services_source_dir() + "/amateur.json");
-    amateur = replace_all(amateur, R"("payload_modes": ["600S", "75S", "75L", "1200S"])",
-                          R"("payload_modes": [])");
+    const auto modes = amateur.find('[', amateur.find("\"payload_modes\""));
+    amateur.replace(modes, amateur.find(']', modes) - modes + 1, "[]");
     std::vector<std::string> refused;
     auto tables = pna::Services::from_texts({{"mars", mars}, {"amateur", amateur}}, &refused);
     CHECK(refused.empty() && tables->find("mars") && tables->find("mars")->payload_modes.size() == 4);
