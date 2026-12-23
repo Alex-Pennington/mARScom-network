@@ -19,6 +19,11 @@ struct ModemDecode {
     // S_UNIDATA_INDICATION, whose report comes later from the controller's
     // status; else a capture, whose listing entry and sidecar give these.
     bool live = false;
+    // The STANAG 5066 node a live indication came from (A.2.1.9), as
+    // s5066::format_address writes it: "0.0.1.2". "" when the indication named
+    // none (source address 0, a bare burst), and for every capture. It is a
+    // node address, never a call.
+    std::string sender;
     std::string mode, interleave, radio;  // "" for none
     bool has_rate = false, has_quality = false;
     double rate_bps = 0, quality_db = 0;
