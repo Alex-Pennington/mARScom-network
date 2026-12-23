@@ -18,11 +18,15 @@
 // A never answers under its call: nor does its BBS machine answer a command
 // sent to its AFMARS address, nor does its orderwire go out under the call. An
 // orderwire in a service with no address of its own is refused.
+// A station the book holds under a short and a further address: a receipt from
+// either matches the message sent to it, whichever of the two that went to; a
+// receipt from a different station matches nothing.
 #include "../src/api_server.h"
 #include "../src/bbs.h"
 #include "../src/core.h"
 #include "../src/json.h"
 #include "../src/loopback_modem.h"
+#include "../src/ops.h"
 #include "check.h"
 #include "services_fixture.h"
 
@@ -335,6 +339,75 @@ int main() {
         JsonValue r = call(a, {{"cmd", "orderwire"}, {"text", "QST QRV"}});
         CHECK(flag(r, "ok"));
         CHECK(logged(a, "orderwire to ALL queued, from " + a_pl + " in the " + PL + " service"));
+        a.stop();
+        h.stop();
+    }
+
+    // ---- PL: one station, a short and a further address in A's book ----
+    {
+        const fs::path sub = dir / "book";
+        fs::create_directories(sub);
+        auto ma = std::make_unique<LoopbackModem>(0);
+        auto mh = std::make_unique<LoopbackModem>(0);
+        LoopbackModem::share({ma.get(), mh.get()});
+        const CoreConfig ca = config(sub, kA, PL);
+        Core a(ca, std::move(ma));
+        Core h(config(sub, kH, PL), std::move(mh));
+        a.set_services(two);
+        h.set_services(pl_only);
+        // The further address is the call; the short one is the ALE address.
+        BookEntry peer, other;
+        peer.name = peer.call = kH.call;
+        peer.ale = "QRH";
+        other.name = other.call = "QQRKK3";
+        other.ale = "QRK";
+        peer.world = other.world = PL;
+        auto book = std::make_shared<Ops>(a.station(), ca.db_path);
+        CHECK(book->book_put(peer, &e) && book->book_put(other, &e));
+        a.set_ops(book);
+        a.start();
+        h.start();
+
+        // A receipt line heard at A from `from`, naming `by` as the receiving
+        // station. H's modem carries every one: A reads the sender in the text.
+        auto receipt = [&](const std::string& from, const std::string& by, const std::string& serial) {
+            const std::string line = a_pl + "-CM DE " + from + "-CM//QSL _R_" + a_pl + " #" + serial +
+                                     " 3331200/" + by + "  //1200K";
+            const std::string id = h.submit(a_pl, 'R', line, &e, SendOpts::in(PL, "", "ACP201_CHAT"));
+            CHECK(!id.empty());
+            return id;
+        };
+        auto receipt_id = [&](const std::string& id) {
+            const JsonValue m = msg(a, id);
+            const JsonValue* r = m.get("receipt");
+            return r && r->type == JsonValue::Type::Object ? str(*r, "receipt_id") : "";
+        };
+        int serial = 41;
+        for (const std::string& to : {peer.ale, peer.call}) {
+            for (const std::string& from : {peer.ale, peer.call}) {
+                const std::string n = "00" + std::to_string(serial++);
+                const std::string id = a.submit(to, 'R', acp127_fixture(to, a_pl, n, "BOOK " + n), &e, SendOpts::in(PL));
+                CHECK(!id.empty() && a.get(id) && a.get(id)->dst == to);
+                CHECK(wait_for([&] { return state_of(a, id) == "sent"; }));
+                // A different station, under either of its own addresses and
+                // naming the right receiving station: no match.
+                for (const std::string& wrong : {other.ale, other.call}) {
+                    const std::string rid = receipt(wrong, to, n);
+                    CHECK(wait_for([&] {
+                        for (auto& ev : a.events(0, 100000))
+                            if (ev.msg_id == rid && has(ev.text, "a receipt for no message of ours")) return true;
+                        return false;
+                    }));
+                    CHECK(!flag(msg(a, id), "receipted"));
+                }
+                const std::string rid = receipt(from, from, n);
+                const bool matched = wait_for([&] { return receipt_id(id) == rid; }, 3000);
+                std::cerr << "  sent to " << to << ", receipt from " << from << ": "
+                          << (matched ? "matched" : "NOT MATCHED") << "\n";
+                CHECK(matched);
+                if (matched) receipted(a, h, id, from);
+            }
+        }
         a.stop();
         h.stop();
     }
