@@ -20,4 +20,7 @@ if(BUILD_TESTING)
     target_link_libraries(test_${suite} PRIVATE network)
     add_test(NAME ${suite} COMMAND test_${suite} "${CMAKE_CURRENT_SOURCE_DIR}/tests/services")
   endforeach()
+  add_test(NAME amateur_table COMMAND ${CMAKE_COMMAND}
+    -DTABLE=${CMAKE_CURRENT_SOURCE_DIR}/tests/services/amateur.json
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_amateur_table.cmake)
 endif()
