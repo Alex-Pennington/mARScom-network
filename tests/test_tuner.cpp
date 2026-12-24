@@ -649,13 +649,13 @@ static void status_and_guide(const fs::path& dir) {
     r = api(*core, R"({"cmd":"status"})");
     CHECK(okv(r) && r.get("tuner") == nullptr);
 
-    // The TUNER guide page: per-channel ports, RF-off switching, 25 W, refused while pinned.
+    // The TUNER guide page: per-channel ports, RF-off switching, 25 W, a tune refused, no tuner.
     r = api(*core, R"({"cmd":"guide_get","id":"TUNER"})");
     CHECK(okv(r));
     std::string text;
     for (auto& l : sub(sub(r, "page"), "lines").arr) text += l.s + " ";
-    for (auto want : {"RX antenna", "TX antenna", "port 1", "RF on", "RF off", "25 W", "pinned", "refused", "VOX",
-                      "With no tuner"})
+    for (auto want : {"RX antenna", "TX antenna", "port 1", "RF on", "RF off", "25 W", "refuses", "VOX",
+                      "does not key the radio", "no tuner fitted"})
         CHECK(contains(text, want));
     bool see_channel = false;
     for (auto& x : sub(sub(r, "page"), "see").arr) see_channel = see_channel || x.s == "FORM-CHANNEL";
