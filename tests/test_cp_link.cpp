@@ -265,10 +265,15 @@ static void operator_hand(const fs::path& dir) {
     // Not cancelled while on the air.
     r = api(*c, "{\"cmd\":\"cancel\",\"id\":\"" + id + "\"}");
     CHECK(!ok(r) && str(r, "error").find("on the air") != std::string::npos);
+    // The failed send is due again in 1 s of whole-second time, which can be
+    // milliseconds away: EMCON keeps it queued while it is cancelled.
+    CHECK(ok(api(*c, R"({"cmd":"emcon","on":"Y"})")) && c->emcon());
     m->finish(false);
     CHECK(wait_for([&] { return state_of(*c, id) == "queued"; }));
     CHECK(ok(api(*c, "{\"cmd\":\"cancel\",\"id\":\"" + id + "\"}")) && state_of(*c, id) == "cancelled");
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(ok(api(*c, R"({"cmd":"emcon","on":"N"})")) && !c->emcon());
+    // Past the retry time: a cancelled message does not go.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1300));
     CHECK(m->count() == 1);
     CHECK(!ok(api(*c, "{\"cmd\":\"release\",\"id\":\"" + id + "\"}")));
     // Stop dispatch while inspecting the reset. Otherwise the sender can

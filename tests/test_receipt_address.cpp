@@ -142,6 +142,7 @@ static const Station kH{"QQRHH2", {{"ars", "QQRHH2"}}};
 
 static CoreConfig config(const fs::path& dir, const Station& s, const std::string& rx_service) {
     CoreConfig c{s.call, (dir / (s.call + "-" + rx_service + ".db")).string(), 3, 1, true};
+    c.durable_commits = false;  // the disk is not under test; a slow sync outlasts the waits here
     c.rx_service = rx_service;
     c.ack_timeout_s = 2;
     c.ack_retries = 50;
