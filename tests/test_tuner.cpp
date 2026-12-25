@@ -641,7 +641,7 @@ static void status_and_guide(const fs::path& dir) {
     CHECK(okv(r));
     std::string text;
     for (auto& l : sub(sub(r, "page"), "lines").arr) text += l.s + " ";
-    for (auto want : {"RX antenna", "TX antenna", "port 1", "RF on", "RF off", "25 W", "refuses", "VOX",
+    for (auto want : {"RX antenna", "TX antenna", "leaves out is 1", "RF on", "RF off", "25 W", "refuses", "VOX",
                       "does not key the radio", "no tuner fitted"})
         CHECK(contains(text, want));
     bool see_channel = false;
