@@ -278,6 +278,10 @@ int main() {
     LoopbackModem::share({ma.get(), mb.get(), mc.get()});
     auto cfg = [&](const std::string& call, const std::string& db) {
         CoreConfig c{call, db, 3, 1, true};
+        // The disk is not under test. With a slow sync, the three cores' one
+        // second resends and the ACKs A refuses keep a new message queued past
+        // any wait here.
+        c.durable_commits = false;
         c.rx_service = "amateur";
         c.ack_timeout_s = 1;  // no ACK comes in amateur: the timer would send it again
         c.ack_retries = 50;
