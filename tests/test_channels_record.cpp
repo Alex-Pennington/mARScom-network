@@ -99,6 +99,23 @@ pna::Channel ch(pna::Core& c, const std::string& name) {
     return x ? *x : pna::Channel{};
 }
 
+// A stored plan with other ports, as a box written before this rule holds it.
+void stored_ports(pna::Core& c, const std::string& name, int rx, int tx) {
+    pna::Channel x = ch(c, name);
+    x.ant_rx = rx;
+    x.ant_tx = tx;
+    std::string err;
+    CHECK(c.ops()->channels().put(x, &err));
+}
+
+// The CHANNEL form's value for a port field.
+std::string form_port(pna::Core& c, const std::string& name, const std::string& key) {
+    pna::JsonValue v = parsed(api(c, R"({"cmd":"form_get","form":"CHANNEL","name":")" + name + "\"}"));
+    for (auto& f : sub(v, "fields").arr)
+        if (str(f, "key") == key) return str(f, "value");
+    return "(no field)";
+}
+
 // A core with a station book (its channel plan), started.
 std::unique_ptr<pna::Core> booked(const fs::path& dir, const std::string& call) {
     auto core = make_core(dir, call);
@@ -114,7 +131,9 @@ int main() {
     auto core = booked(s.dir, "STA-A");
     CHECK(okv(parsed(put(*core, "PRAC-A", A, R"(,"label":"PRAC-NET-A","use":"NET")"))));
     CHECK(okv(parsed(put(*core, "PRAC-B", A))));
-    CHECK(okv(parsed(put(*core, "PRAC-C", A, R"(,"use":"SCAN","ant_rx":"2")"))));
+    CHECK(okv(parsed(put(*core, "PRAC-C", A, R"(,"use":"SCAN")"))));
+    stored_ports(*core, "PRAC-A", 2, 2);
+    stored_ports(*core, "PRAC-C", 2, 2);
 
     // ---- No station controller set up: the plan rows, and record none.
     {
@@ -124,6 +143,9 @@ int main() {
         const pna::JsonValue& a = row(v, "PRAC-A", A);
         CHECK(is_null(a, "mode") && has(a, "in_record") && !bl(a, "in_record") && bl(a, "held"));
         CHECK(str(sub(v, "record"), "state") == "none" && contains(str(sub(v, "record"), "why"), "controller-socket"));
+        // No controller: no port is known, whatever the plan holds.
+        CHECK(is_null(a, "ant_rx") && is_null(a, "ant_tx") && form_port(*core, "PRAC-A", "ant_tx").empty());
+        v = parsed(api(*core, R"({"cmd":"channels_list"})"));
         v = parsed(api(*core, R"({"cmd":"channels_reload"})"));
         CHECK(!okv(v) && contains(str(v, "error"), "controller-socket") && contains(str(v, "error"), "nothing reloaded"));
     }
@@ -152,6 +174,11 @@ int main() {
         CHECK(bl(bt, "loadable") && str(bt, "source") == "table of record" && str(bt, "label").empty());
         // PRAC-C: the table has none.
         CHECK(is_null(row(v, "PRAC-C", A), "mode") && !bl(row(v, "PRAC-C", A), "in_record"));
+        // The ports are the table's: a row that names none is 1, whatever the
+        // plan holds; a channel the table does not have is not known.
+        CHECK(nm(a, "ant_rx") == 1 && nm(a, "ant_tx") == 1);
+        CHECK(is_null(row(v, "PRAC-C", A), "ant_tx") && is_null(b, "ant_rx"));
+        CHECK(form_port(*core, "PRAC-A", "ant_tx") == "1" && form_port(*core, "PRAC-C", "ant_tx").empty());
         // A table row with a designator the plan doesn't hold.
         const pna::JsonValue& t = row(v, "PRAC-R", A);
         CHECK(!bl(t, "held") && bl(t, "in_record") && bl(t, "loadable") && str(t, "use") == "NET");
@@ -184,6 +211,7 @@ int main() {
         pna::JsonValue v = parsed(api(*core, R"({"cmd":"channels_list"})"));
         CHECK(okv(v) && sub(v, "channels").arr.size() == 3 && str(sub(v, "record"), "state") == "none");
         CHECK(contains(str(sub(v, "record"), "why"), "channels-dir") && !bl(row(v, "PRAC-A", A), "in_record"));
+        CHECK(is_null(row(v, "PRAC-A", A), "ant_tx"));
     }
     // The controller not answering: the plan still listed.
     {
@@ -191,6 +219,7 @@ int main() {
         pna::JsonValue v = parsed(api(*core, R"({"cmd":"channels_list"})"));
         CHECK(okv(v) && sub(v, "channels").arr.size() == 3 && str(sub(v, "record"), "state") == "not answering");
         CHECK(contains(str(sub(v, "record"), "why"), "isn't answering") && is_null(row(v, "PRAC-A", A), "mode"));
+        CHECK(is_null(row(v, "PRAC-A", A), "ant_tx"));
         // Silent: channel_put and channel_remove can't tell, and aren't refused.
         CHECK(okv(parsed(put(*core, "PRAC-T", A))));
         CHECK(okv(parsed(api(*core, R"({"cmd":"channel_remove","name":"PRAC-T"})"))));
@@ -208,9 +237,11 @@ int main() {
         CHECK(!okv(v) && str(v, "error") ==
                              "channel PRAC-A is a channel of the table of record, in service amateur: the table gives its service");
         CHECK(ch(*core, "PRAC-A").world == A);
-        // Label, use and ports work as before, by hand.
+        // Label and use work by hand; a port sent is ignored and the table's is kept.
         v = parsed(put(*core, "PRAC-A", A, R"(,"label":"PRAC-NET-1","ant_tx":"2")"));
-        CHECK(okv(v) && str(v, "result") == "replaced" && str(v, "label") == "PRAC-NET-1" && nm(v, "ant_tx") == 2);
+        CHECK(okv(v) && str(v, "result") == "replaced" && str(v, "label") == "PRAC-NET-1" && nm(v, "ant_tx") == 1);
+        CHECK(names(v, "ignored") == std::vector<std::string>{"ant_tx"});
+        CHECK(contains(str(v, "note"), "channel table sets the tuner ports") && ch(*core, "PRAC-A").ant_tx == 1);
         CHECK(ch(*core, "PRAC-A").source == "ENTERED BY HAND");
         // A channel the table doesn't hold in its service moves as before.
         CHECK(okv(parsed(put(*core, "PRAC-C", B))) && ch(*core, "PRAC-C").world == B);
@@ -249,7 +280,14 @@ int main() {
         CHECK(nm(sub(v, "names_file"), "rows") == 3 && str(sub(v, "names_file"), "written_at") == "2099-12-31T15:00:00.000Z");
         auto& plan = core->ops()->channels();
         CHECK(ch(*core, "PRAC-A").label == "PRAC-NET-1" && ch(*core, "PRAC-A").source == "TABLE OF RECORD");
-        CHECK(ch(*core, "PRAC-A").ant_tx == 2);  // the row gives no ports: kept
+        CHECK(ch(*core, "PRAC-A").ant_tx == 1);  // the row gives no port: 1
+        // A channel the table does not have: its stored port is put back to 1.
+        CHECK(ch(*core, "PRAC-C").ant_rx == 1 && ch(*core, "PRAC-C").ant_tx == 1);
+        // A port sent for a row that names 2: the plan keeps the table's.
+        {
+            pna::JsonValue p = parsed(put(*core, "PRAC-R", A, R"(,"ant_rx":"1")"));
+            CHECK(okv(p) && str(p, "result") == "same" && nm(p, "ant_rx") == 2 && ch(*core, "PRAC-R").ant_rx == 2);
+        }
         CHECK(ch(*core, "PRAC-B").world == B && ch(*core, "PRAC-B").label == "PRAC-B");
         CHECK(ch(*core, "PRAC-R").use == "NET" && ch(*core, "PRAC-R").ant_rx == 2 && ch(*core, "PRAC-R").world == A);
         CHECK(ch(*core, "PRAC-OLD").label == "PRAC-OLD" && ch(*core, "PRAC-OLD").source == "TABLE OF RECORD");

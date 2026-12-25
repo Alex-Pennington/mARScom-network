@@ -56,6 +56,10 @@ static double num(const JsonValue& v, const char* k) {
     const JsonValue* x = v.get(k);
     return x && x->type == JsonValue::Type::Number ? x->n : -1;
 }
+static bool bl(const JsonValue& v, const char* k) {
+    const JsonValue* x = v.get(k);
+    return x && x->type == JsonValue::Type::Bool && x->b;
+}
 static const JsonValue& sub(const JsonValue& v, const char* k) {
     static JsonValue none;
     const JsonValue* x = v.get(k);
@@ -236,8 +240,7 @@ static const JsonValue* field_of(const JsonValue& form, const std::string& key) 
 }
 
 static void channel_form(const fs::path& dir) {
-    // The template itself: two choices, 1 or 2, no default (a blank port is
-    // not sent, so the channel keeps the one it holds), with guide text.
+    // The template itself: the two ports are shown, never entered or sent.
     forms::Template t;
     std::string err;
     bool found = false;
@@ -250,10 +253,9 @@ static void channel_form(const fs::path& dir) {
         auto f = std::find_if(t.fields.begin(), t.fields.end(), [&](const forms::Field& x) { return x.key == key; });
         CHECK(f != t.fields.end());
         if (f == t.fields.end()) continue;
-        CHECK(f->kind == "choice" && f->choices.size() == 2 && f->choices[0].value == "1" && f->choices[1].value == "2");
-        CHECK(f->def.empty() && !f->required && !f->fill);
-        CHECK(contains(f->help, "1 or 2") && contains(f->help, "RF off") &&
-              contains(f->help, "Blank keeps the port the channel has (1 for a new one)"));
+        CHECK(f->shown && !f->send && f->def.empty() && !f->required && !f->fill);
+        CHECK(contains(f->help, "channel table sets it") && contains(f->help, "You cannot change it here") &&
+              contains(f->help, "not known"));
     }
 
     auto core = std::make_unique<Core>(on_mars_link(CoreConfig{"STA-A", (dir / "STA-A.db").string(), 3, 1, true}),
@@ -262,51 +264,36 @@ static void channel_form(const fs::path& dir) {
     auto ops = std::make_shared<Ops>("STA-A", (dir / "STA-A.db").string());
     core->set_ops(ops);
 
-    // The form as drawn: both fields.
+    // The form as drawn: both fields, marked shown.
     JsonValue r = api(*core, R"({"cmd":"form_get","form":"CHANNEL"})");
     CHECK(okv(r) && field_of(r, "ant_rx") && field_of(r, "ant_tx"));
-    if (field_of(r, "ant_tx")) CHECK(contains(str(*field_of(r, "ant_tx"), "help"), "Tunes and tuner memories"));
-
-    // Left out on a channel the plan holds (plan_file left P1 on RX 1, TX 2):
-    // kept. Left out on a new channel: 1 and 1.
-    CHECK(ops->channels().get("P1") && ops->channels().get("P1")->ant_tx == 2);
-    r = api(*core, R"({"cmd":"form_submit","form":"CHANNEL","name":"P1","frequency":"5000"})");
-    CHECK(okv(r));
-    CHECK(ops->channels().get("P1") && ops->channels().get("P1")->ant_rx == 1 && ops->channels().get("P1")->ant_tx == 2);
-    r = api(*core, R"({"cmd":"form_submit","form":"CHANNEL","name":"P5","frequency":"7000","service":"mars"})");
+    if (field_of(r, "ant_tx")) CHECK(bl(*field_of(r, "ant_tx"), "shown"));
+    // A port sent to the form changes nothing (plan_file left P1 on RX 1, TX 2).
+    for (auto v : {"1", "3"}) {
+        r = api(*core, std::string(R"({"cmd":"form_submit","form":"CHANNEL","name":"P1","ant_rx":"2","ant_tx":")") + v +
+                           "\"}");
+        CHECK(okv(r));
+        CHECK(ops->channels().get("P1")->ant_rx == 1 && ops->channels().get("P1")->ant_tx == 2);
+    }
+    r = api(*core, R"({"cmd":"form_submit","form":"CHANNEL","name":"P5","service":"mars","ant_tx":"2"})");
     CHECK(okv(r));
     CHECK(ops->channels().get("P5") && ops->channels().get("P5")->ant_rx == 1 && ops->channels().get("P5")->ant_tx == 1);
-    // RX on 1, TX on 1, then TX on 2.
-    r = api(*core, R"({"cmd":"form_submit","form":"CHANNEL","name":"P1","frequency":"5000","ant_rx":"1","ant_tx":"1"})");
-    CHECK(okv(r) && num(sub(r, "result"), "ant_tx") == 1 && str(sub(r, "result"), "result") == "replaced");
-    r = api(*core, R"({"cmd":"form_submit","form":"CHANNEL","name":"P1","frequency":"5000","ant_rx":"1","ant_tx":"2"})");
-    CHECK(okv(r) && num(sub(r, "result"), "ant_tx") == 2 && str(sub(r, "result"), "result") == "replaced");
-    CHECK(ops->channels().get("P1")->ant_tx == 2);
-    // Anything but 1 or 2: the form names the field and changes nothing.
-    for (auto bad : {"3", "0", "A", "12", "-1"}) {
-        r = api(*core, std::string(R"({"cmd":"form_submit","form":"CHANNEL","name":"P1","frequency":"5000","ant_tx":")") +
-                           bad + "\"}");
-        CHECK(!okv(r) && !sub(r, "problems").arr.empty() && str(sub(r, "problems").arr[0], "field") == "ant_tx");
-    }
-    CHECK(ops->channels().get("P1")->ant_tx == 2);
-    // Blank on the form keeps the port held.
-    r = api(*core, R"({"cmd":"form_submit","form":"CHANNEL","name":"P1","frequency":"5000","ant_rx":"","ant_tx":""})");
-    CHECK(okv(r) && ops->channels().get("P1")->ant_tx == 2 && ops->channels().get("P1")->ant_rx == 1);
-    // Opening the channel again shows its ports, never its frequency.
-    api(*core, R"({"cmd":"channel_put","name":"P2","frequency":"10000","ant_rx":"2","ant_tx":"2","service":"mars"})");
-    r = api(*core, R"({"cmd":"form_get","form":"CHANNEL","name":"P2"})");
-    CHECK(okv(r) && field_of(r, "ant_rx") && str(*field_of(r, "ant_rx"), "value") == "2");
-    CHECK(!contains(ApiServer::handle(*core, R"({"cmd":"form_get","form":"CHANNEL","name":"P2"})"), "10000"));
-    // channel_put straight: checked the same way; left out keeps what's held.
-    r = api(*core, R"({"cmd":"channel_put","name":"P2","frequency":"10000","ant_tx":"5"})");
-    CHECK(!okv(r) && contains(str(r, "error"), "1 or 2"));
-    r = api(*core, R"({"cmd":"channel_put","name":"P2","frequency":"10000","use":"SECONDARY"})");
-    CHECK(okv(r) && num(r, "ant_rx") == 2 && num(r, "ant_tx") == 2);
+    // channel_put straight: taken, the ports ignored with a note, none given back
+    // as the port (no channel table here).
+    r = api(*core, R"({"cmd":"channel_put","name":"P1","ant_rx":"2","ant_tx":"5"})");
+    CHECK(okv(r) && contains(str(r, "note"), "channel table sets the tuner ports"));
+    CHECK(sub(r, "ignored").arr.size() == 2 && !field_of(r, "ant_tx"));
+    CHECK(r.get("ant_tx") && r.get("ant_tx")->type == JsonValue::Type::Null);
+    CHECK(ops->channels().get("P1")->ant_rx == 1 && ops->channels().get("P1")->ant_tx == 2);
+    // With no channel table the list and the form give no port.
     r = api(*core, R"({"cmd":"channels_list"})");
     bool listed = false;
     for (auto& c : sub(r, "channels").arr)
-        if (str(c, "name") == "P2") listed = num(c, "ant_rx") == 2 && num(c, "ant_tx") == 2;
+        if (str(c, "name") == "P1")
+            listed = c.get("ant_tx") && c.get("ant_tx")->type == JsonValue::Type::Null;
     CHECK(listed);
+    r = api(*core, R"({"cmd":"form_get","form":"CHANNEL","name":"P1"})");
+    CHECK(okv(r) && field_of(r, "ant_tx") && str(*field_of(r, "ant_tx"), "value").empty());
 }
 
 // ---------------------------------------------------------------- forwarding
