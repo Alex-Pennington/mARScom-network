@@ -385,7 +385,9 @@ void Core::handle_key_result(const std::string& burst, bool keyed, const std::st
     const bool plain = m->link == "plain" || (!is_broadcast(m->dst) && link_format_locked(m->dst) == "plain");
     const bool cp_chat = plain && m->body.compare(0, 5, "chat|") == 0;
     const bool awaits = !delivered && !is_broadcast(m->dst) && cfg_.send_acks && (!plain || cp_chat);
-    store_.mark_sent(m->id, awaits && cfg_.ack_timeout_s > 0 ? now_utc() + cfg_.ack_timeout_s : 0, delivered);
+    // Acked before this result: the ACK counted the send (receive.inc).
+    if (m->state == "acked") store_.set_state(m->id, "delivered", "");
+    else store_.mark_sent(m->id, awaits && cfg_.ack_timeout_s > 0 ? now_utc() + cfg_.ack_timeout_s : 0, delivered);
     // The Transport ack clock (QSL, resend) starts here, at the key's result.
     if (delivered) log(m->id, burst + " delivered by 5066 ARQ");
     else if (is_broadcast(m->dst)) log(m->id, burst + " " + kd + ": sent to all stations, no ack expected");

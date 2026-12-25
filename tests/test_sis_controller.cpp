@@ -2249,8 +2249,10 @@ int main() {
             f.linked = R"([{"service":"mars","to":"FARSTN","arq":true}])";
         }
         f.mode = "hold";
-        for (bool early : {true, false}) {
-            const std::string serial = early ? "0051" : "0052";
+        // So can the peer's ACK: the send counts once, at the ACK.
+        for (const std::string order : {"receipt-early", "receipt-late", "ack-early"}) {
+            const bool early = order == "receipt-early", ack_early = order == "ack-early";
+            const std::string serial = early ? "0051" : ack_early ? "0053" : "0052";
             const std::string id = s.written(
                 "FARSTN", "VZCZC\r\nRR FARSTN DE AAA #" + serial +
                           " 3331200\r\nR 291200Z NOV 2099\r\nFM AAA\r\nTO FARSTN\r\nBT\r\nUNCLAS\r\nARQ\r\nBT\r\nNNNN\r\n");
@@ -2276,9 +2278,22 @@ int main() {
                 CHECK(s.state(id) == "written" && s.core->get(id)->sends == 0);
                 CHECK(s.core->out_receipt(id).has_value());
             }
+            if (ack_early) {
+                Frame ack;
+                ack.type = FrameType::Ack;
+                ack.id = id;
+                ack.src = "FARSTN";
+                ack.dst = "AAA";
+                ack.prec = 'R';
+                CHECK(f.indicate("mars", 13, ind(encode(ack))));
+                CHECK(wait_for([&] { return s.state(id) == "acked"; }, 5000));
+                CHECK(s.core->get(id)->sends == 1);
+                receipt(rid);
+                CHECK(s.core->out_receipt(id).has_value());
+            }
             CHECK(f.answer_one(true));
             CHECK(wait_for([&] { return s.state(id) == "delivered"; }, 5000));
-            if (!early) receipt(rid);
+            if (order == "receipt-late") receipt(rid);
             const auto recorded = s.core->out_receipt(id);
             CHECK(recorded && recorded->receipt_id == rid);
             CHECK(s.state(id) == "delivered" && s.core->get(id)->sends == 1);

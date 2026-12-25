@@ -153,20 +153,27 @@ void Core::handle_rx(const std::string& bytes, bool from_sis) {
             auto m = store_.get(f.id);
             if (m && m->direction == "out" && m->dst == f.src && (!sis_link() || m->world == rx_service_)) {
                 if (m->state != "acked" && m->state != "delivered") {
-                    // On an instant pair the peer can reply before our TX callback.
-                    // Record the first completed send before exposing its ACK so
-                    // a subsequent operator receipt can match this message.
+                    // The peer can answer before this send's own result: before
+                    // our TX callback, or before the station controller's result
+                    // for a burst it was handed. The ACK shows the send went out,
+                    // so count it now, before "acked" is visible: a receipt can
+                    // then match the message. handle_tx_done and
+                    // handle_key_result do not count an acked message again.
+                    const bool uncounted = (m->state == "sending" && on_air_ && on_air_->id == f.id) ||
+                                           handed_down(*m, nullptr);
+                    auto settle = [&] {
+                        if (uncounted) store_.mark_sent(f.id, 0);
+                        store_.set_state(f.id, "acked");
+                    };
                     if (cfg_.instant_loopback) {
                         const auto event = without_dial_tags("acked by " + f.src);
                         store_.atomic([&] {
-                            if (on_air_ && on_air_->id == f.id && m->state == "sending" && m->sends == 0)
-                                store_.mark_sent(f.id, 0);
-                            store_.set_state(f.id, "acked");
+                            settle();
                             record_event(f.id, event);
                         });
                         if (log_fn_) log_fn_(f.id + ": " + event);
                     } else {
-                        store_.set_state(f.id, "acked");
+                        store_.atomic(settle);
                         log(f.id, "acked by " + f.src);
                     }
                 }
