@@ -143,6 +143,20 @@ std::vector<RecordRow> rows_in(const JsonValue& body) {
     return out;
 }
 
+// The tuner port the controller takes from a row: 1 when the row names none.
+int keyed_port(int given) { return given ? given : 1; }
+
+// A channel's tuner ports for a reply: its row of the table of record, else null
+// (not known). The plan's stored ports are never given.
+void write_ports(JsonWriter& w, const RecordRow* r) {
+    if (r) {
+        w.field("ant_rx", keyed_port(r->ant_rx)).field("ant_tx", keyed_port(r->ant_tx));
+    } else {
+        w.field_null("ant_rx");
+        w.field_null("ant_tx");
+    }
+}
+
 ChannelRecord read_record(GaleKey* gk) {
     ChannelRecord rec;
     if (!gk) {
@@ -227,9 +241,8 @@ std::string channels_list_reply(AleHost& plan, ChannelPlan& channels, GaleKey* g
             .field("world", c.world)
             .field("label", c.label)
             .field("use", c.use)
-            .field("source", source_text(c.source))
-            .field("ant_rx", c.ant_rx)
-            .field("ant_tx", c.ant_tx);
+            .field("source", source_text(c.source));
+        write_ports(w, r);
         // The table's mode, for the screen only: the plan holds none.
         if (r && r->has_mode) w.field("mode", r->mode);
         else w.field_null("mode");
@@ -243,9 +256,8 @@ std::string channels_list_reply(AleHost& plan, ChannelPlan& channels, GaleKey* g
             .field("service", r.service)
             .field("world", r.service)
             .field("use", r.use)
-            .field("source", kSourceRecord)
-            .field("ant_rx", r.ant_rx ? r.ant_rx : 1)
-            .field("ant_tx", r.ant_tx ? r.ant_tx : 1);
+            .field("source", kSourceRecord);
+        write_ports(w, &r);
         if (r.has_mode) w.field("mode", r.mode);
         else w.field_null("mode");
         w.field("in_record", true).field("held", false).field("loadable", not_loadable_why(plan, r, counts).empty());
@@ -330,8 +342,8 @@ std::string channels_reload_reply(AleHost& plan, ChannelPlan& channels, GaleKey*
         } else {
             c.use = old ? old->use : "";
         }
-        c.ant_rx = row.ant_rx ? row.ant_rx : old ? old->ant_rx : 1;
-        c.ant_tx = row.ant_tx ? row.ant_tx : old ? old->ant_tx : 1;
+        c.ant_rx = keyed_port(row.ant_rx);
+        c.ant_tx = keyed_port(row.ant_tx);
         c.source = kSourceRecord;
         if (!old) {
             ++added;
@@ -345,6 +357,20 @@ std::string channels_reload_reply(AleHost& plan, ChannelPlan& channels, GaleKey*
             continue;
         }
         ++replaced;
+        puts.push_back(c);
+    }
+    // Every other channel of the plan takes its row's ports, or 1: a stored port
+    // the table does not give is not kept. Not counted as replaced.
+    int ports_reset = 0;
+    for (auto c : channels.list()) {
+        if (c.world.empty() || std::any_of(puts.begin(), puts.end(), [&](const Channel& x) { return x.name == c.name; }))
+            continue;
+        const RecordRow* r = rec.find(c.name, c.world);
+        const int rx = keyed_port(r ? r->ant_rx : 0), tx = keyed_port(r ? r->ant_tx : 0);
+        if (c.ant_rx == rx && c.ant_tx == tx) continue;
+        c.ant_rx = rx;
+        c.ant_tx = tx;
+        ++ports_reset;
         puts.push_back(c);
     }
     if (!puts.empty()) {
@@ -362,7 +388,8 @@ std::string channels_reload_reply(AleHost& plan, ChannelPlan& channels, GaleKey*
     plan.note("channels reloaded from the table of record: " + std::to_string(added) + " added, " +
               std::to_string(replaced) + " replaced, " + std::to_string(same) + " same, " +
               std::to_string(moved.size()) + " moved, " + std::to_string(not_loadable.size()) + " not loadable, " +
-              std::to_string(not_in_record.size()) + " no longer in the table");
+              std::to_string(not_in_record.size()) + " no longer in the table, " + std::to_string(ports_reset) +
+              " more with ports put back to the table's");
     JsonWriter w;
     w.begin_object().field("ok", true).field("added", added).field("replaced", replaced).field("same", same);
     w.begin_array("moved");
@@ -412,6 +439,12 @@ std::optional<std::string> handle_channels(AleHost& plan, GaleKey* gk, const std
         std::vector<std::string> ignored;
         for (const char* k : {"frequency", "unit", "mode"})
             if (req.count(k)) ignored.push_back(k);
+        const bool dial_ignored = !ignored.empty();
+        // Only the station's channel table sets the tuner ports: an older
+        // client's or station tool's are ignored, with a note, never stored.
+        const bool ports_ignored = req.count("ant_rx") || req.count("ant_tx");
+        for (const char* k : {"ant_rx", "ant_tx"})
+            if (req.count(k)) ignored.push_back(k);
         auto old = ops->get(c.name);
         // The channel's service and HFLink label. Left out, each keeps what
         // the channel had (a new channel must name its service); an empty
@@ -432,26 +465,21 @@ std::optional<std::string> handle_channels(AleHost& plan, GaleKey* gk, const std
         for (auto& ch : c.use) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
         if (looks_like_frequency(c.use)) c.use.clear();
         c.source = "entered by hand";
-        // The tuner's antenna ports (docs/forms.md, CHANNEL): 1 or 2. Left
-        // out, the channel keeps what it had (1 for a new one); blank is 1.
-        for (auto [key, port] : {std::pair<const char*, int*>{"ant_rx", &c.ant_rx}, {"ant_tx", &c.ant_tx}}) {
-            if (!req.count(key)) continue;
-            const std::string& v = req[key];
-            if (v.empty() || v == "1") *port = 1;
-            else if (v == "2") *port = 2;
-            else return err_reply(std::string(key) + ": the tuner port, 1 or 2");
-        }
         if (old && !has_use) c.use = old->use;
-        if (c.ant_rx == 0) c.ant_rx = old ? old->ant_rx : 1;
-        if (c.ant_tx == 0) c.ant_tx = old ? old->ant_tx : 1;
         if (c.world.empty() && old) c.world = old->world;  // a new channel names its service: no default
+        const ChannelRecord rec = read_record(gk);
         // A channel of the table of record keeps the table's service (docs/api.md,
         // "The channel table of record"): the controller is asked only for a move.
-        if (old && !old->world.empty() && c.world != old->world && read_record(gk).find(old->name, old->world))
+        if (old && !old->world.empty() && c.world != old->world && rec.find(old->name, old->world))
             return err_reply("channel " + old->name + " is a channel of the table of record, in service " + old->world +
                              ": the table gives its service");
         if (!c.label_given) c.label = old ? old->label : "";
         c.label_given = true;
+        // The ports follow the table. With none to read, the plan keeps what it
+        // holds (1 for a new channel), and no reply gives it as the port.
+        const RecordRow* row = rec.find(c.name, c.world);
+        c.ant_rx = row ? keyed_port(row->ant_rx) : old ? old->ant_rx : 1;
+        c.ant_tx = row ? keyed_port(row->ant_tx) : old ? old->ant_tx : 1;
         bool same = old && old->use == c.use && old->ant_rx == c.ant_rx && old->ant_tx == c.ant_tx &&
                     old->world == c.world && old->label == c.label;
         if (!same && !ops->put(c, &err)) return err_reply(err);
@@ -464,15 +492,18 @@ std::optional<std::string> handle_channels(AleHost& plan, GaleKey* gk, const std
             .field("name", now ? now->name : c.name)
             .field("result", result)
             .field("use", now ? now->use : c.use)
-            .field("ant_rx", now ? now->ant_rx : c.ant_rx)
-            .field("ant_tx", now ? now->ant_tx : c.ant_tx)
             .field("service", now ? now->world : c.world)
             .field("world", now ? now->world : c.world)
             .field("label", now ? now->label : c.label);
+        write_ports(w, row);
         if (!ignored.empty()) {
             w.begin_array("ignored");
             for (auto& k : ignored) w.field("", k);
-            w.end_array().field("note", "frequency and mode are the station controller's: not stored");
+            std::string note;
+            if (dial_ignored) note = "frequency and mode are the station controller's: not stored";
+            if (ports_ignored)
+                note += std::string(note.empty() ? "" : "; ") + "the station's channel table sets the tuner ports: not stored";
+            w.end_array().field("note", note);
         }
         w.end_object();
         return w.str();
