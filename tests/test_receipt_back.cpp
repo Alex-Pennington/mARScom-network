@@ -9,6 +9,7 @@
 // here is made up.
 #include "../src/api_server.h"
 #include "../src/core.h"
+#include "../src/frame.h"
 #include "../src/json.h"
 #include "../src/loopback_modem.h"
 #include "../src/ops.h"
@@ -17,6 +18,7 @@
 
 #include <sqlite3.h>
 
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -115,6 +117,86 @@ private:
     std::mutex mu_;
     std::string last_;
 };
+
+// A modem that ends each send only when the test says so, and hears only what
+// the test gives it.
+class HandModem : public ModemDriver {
+public:
+    void start(Callbacks cb) override { cb_ = std::move(cb); }
+    void stop() override {}
+    bool ready() const override { return true; }
+    bool busy() const override { return false; }
+    bool send(const std::string&) override {
+        ++sends_;
+        return true;
+    }
+    std::string describe() const override { return "hand"; }
+    int sends() const { return sends_; }
+    void hear(const std::string& bytes) { cb_.on_rx(bytes); }
+    void done() { cb_.on_tx_done(true, ""); }
+
+private:
+    Callbacks cb_;
+    std::atomic<int> sends_{0};
+};
+
+// The peer's ACK is heard before the send has returned. The send counts, once,
+// and the peer's receipt is taken, whether it comes before the send returns or
+// after. A message that was never sent still counts none and takes no receipt.
+static void early_ack(const fs::path& dir, bool instant, bool receipt_first) {
+    fs::create_directories(dir);
+    auto modem = std::make_unique<HandModem>();
+    auto* wire = modem.get();
+    CoreConfig cfg{"TEST-RXA", (dir / "a.db").string(), 3, 1, false};
+    cfg.rx_service = "amateur";
+    cfg.ack_timeout_s = 0;
+    cfg.instant_loopback = instant;
+    const auto own = dir / "own.txt";
+    std::ofstream(own) << "TEST-RXA\n";
+    cfg.own_address_files["amateur"] = own.string();
+    Core a(cfg, std::move(modem));
+    a.set_services(test_services_with_amateur_key_policy());
+    a.start();
+    std::string error;
+    auto hear = [&](FrameType type, const std::string& id, const std::string& body) {
+        Frame f;
+        f.type = type;
+        f.id = id;
+        f.src = "TEST-RXB";
+        f.dst = "TEST-RXA";
+        f.prec = 'R';
+        f.body = body;
+        wire->hear(encode(f));
+    };
+    auto receipt = [&](const std::string& rid, const std::string& serial) {
+        hear(FrameType::Msg, rid, receipt_line("TEST-RXA", "TEST-RXB", "TEST-RXA", serial, "TEST-RXB"));
+    };
+    auto submit = [&](const std::string& serial) {
+        return a.submit("TEST-RXB", 'R', acp127_fixture("TEST-RXB", "TEST-RXA", serial, "EARLY ACK"), &error,
+                        SendOpts::in("amateur"));
+    };
+
+    const auto sent = submit("0061");
+    CHECK(!sent.empty() && wait_for([&] { return wire->sends() == 1; }));
+    hear(FrameType::Ack, sent, "");
+    CHECK(a.get(sent) && a.get(sent)->state == "acked" && a.get(sent)->sends == 1);
+    hear(FrameType::Ack, sent, "");  // heard twice: still one send
+    if (receipt_first) receipt("EARLY-QSL", "0061");
+    wire->done();
+    if (!receipt_first) receipt("EARLY-QSL", "0061");
+    CHECK(a.get(sent) && a.get(sent)->state == "acked" && a.get(sent)->sends == 1);
+    CHECK(receipt_id_of(msg(a, sent)) == "EARLY-QSL");
+
+    a.set_emcon(true);
+    const auto unsent = submit("0062");
+    CHECK(!unsent.empty());
+    hear(FrameType::Ack, unsent, "");
+    receipt("UNSENT-QSL", "0062");
+    CHECK(a.get(unsent) && a.get(unsent)->sends == 0);
+    CHECK(receipt_id_of(msg(a, unsent)).empty());
+    CHECK(logged(a, "UNSENT-QSL", unsent + ": no completed send"));
+    a.stop();
+}
 
 // RC-E01: a QSL identifies the transmission heading, not the local row ID.
 static void repeated_copies(const fs::path& dir, const std::string& service) {
@@ -568,6 +650,10 @@ int main() {
     repeated_copies(dir / "amateur", "amateur");
     repeated_copies(dir / "mars", "mars");
     service_mismatch(dir / "mismatch");
+    for (const bool instant : {false, true})
+        for (const bool receipt_first : {false, true})
+            early_ack(dir / ("early-" + std::to_string(instant) + std::to_string(receipt_first)), instant,
+                      receipt_first);
     fs::remove_all(dir);
     return check::report("test_receipt_back");
 }
