@@ -15,7 +15,6 @@
 // Calls and data are made up. The frequencies are public time-signal ones.
 #include "../src/api_server.h"
 #include "../src/channels.h"
-#include "../src/codress.h"
 #include "../src/compose.h"
 #include "../src/core.h"
 #include "../src/first_start.h"
@@ -747,38 +746,16 @@ static void rally(const fs::path& dir) {
     A.core->stop();
 }
 
-// Random cipher groups can look like a number and a unit ("KC" after a
-// number group). A sealed block's group lines must not trip the clear-text
-// frequency guard, or a sealed tape fails to send now and then; the same
-// line in clear text still does.
-static bool says_frequency(Core& c, const std::string& text) {
-    JsonValue r = call(c, {{"cmd", "compose_check"}, {"template", "FREE_FORM"}, {"procedure", "ACP127_PLAINDRESS"},
-                            {"prec", "R"}, {"routing", "STA-D"}, {"originator", c.station()},
-                            {"from", "MARS STATION " + c.station()}, {"to", "STA-D"}, {"to_station", "STA-D"},
-                            {"text", text}});
-    for (auto& i : arr(r, "issues"))
-        if (str(i, "text").find("frequency") != std::string::npos) return true;
-    return false;
-}
-
-static void groups_not_frequencies(Core& c) {
-    std::string tripping;
-    unsigned seed = 7;
-    for (int tries = 0; tries < 200000 && tripping.empty(); ++tries) {
-        std::string bytes(64, '\0');
-        for (auto& b : bytes) b = static_cast<char>((seed = seed * 1103515245u + 12345u) >> 16);
-        auto g = codress::to_groups(bytes);
-        for (size_t i = 0; i + 7 <= g.size() && tripping.empty(); i += 7) {
-            std::string line;
-            for (size_t k = i; k < i + 7; ++k) line += (line.empty() ? "" : " ") + g[k];
-            if (compose::looks_like_frequency(line)) tripping = line;
-        }
-    }
-    CHECK(!tripping.empty());
-    std::cerr << "  a group line the guard would trip on: found\n";
-    CHECK(!says_frequency(c, "PNA SEALED TAPE 1\nTO STA-D\nGR 7\n" + tripping + "\nEND PNA SEALED TAPE"));
-    CHECK(says_frequency(c, "NOTES\n" + tripping + "\nEND"));
-    CHECK(says_frequency(c, "PNA SEALED TAPE 1\nGR 7\n" + tripping + "\nMEET ON 10.000 MHZ\nEND"));
+// Text that reads as a frequency is message text: it arrives as written.
+static void frequency_text_arrives(Core& from, Core& to) {
+    const std::string text = "MEET ON 10.000 MHZ OR 12345 KHZ";
+    JsonValue r = call(from, {{"cmd", "compose_send"}, {"service", "mars"}, {"template", "FREE_FORM"}, {"procedure", "ACP127_PLAINDRESS"},
+                              {"prec", "R"}, {"routing", "STA-D"}, {"originator", from.station()},
+                              {"from", "MARS STATION " + from.station()}, {"to", "STA-D"}, {"to_station", "STA-D"},
+                              {"text", text}});
+    const std::string id = str(r, "id");
+    CHECK(wait_for([&] { return to.get(id).has_value(); }));
+    CHECK(to.get(id) && to.get(id)->body.find(text) != std::string::npos);
 }
 
 // All requested parts can go at the next net slot.
@@ -791,7 +768,7 @@ static void pacing(const fs::path& dir) {
     Box C = out_of_can(dir / "pc", "NCS-C", std::move(mc));
     Box D = out_of_can(dir / "pd", "STA-D", std::move(md));
     if (!pair_up(C, D)) return;
-    groups_not_frequencies(*C.core);
+    frequency_text_arrives(*C.core, *D.core);
     radio_c->hold(true);
     JsonValue r = form(*C.core, "NET_TAPE", {{"net", "slow net"}, {"members", "STA-D"}, {"days", "62"}});
     std::vector<std::string> ids;

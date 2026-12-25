@@ -406,45 +406,19 @@ int main() {
         } else {
             CHECK(false);
         }
-        // A card whose fingerprint reads as a number and a unit ("3MC4") still
-        // goes: the FP line is not text (phoenix_nest_mars#9, 1 card in ~700).
-        // The same line outside a card is still refused.
-        const std::string fp_send = R"({"cmd":"compose_send","service":"mars","to_station":"STA-B",)"
-                                    R"("template":"FREE_FORM","procedure":"ACP127_PLAINDRESS","prec":"R",)"
-                                    R"("routing":"STA-B","to":"STA-B","text":")";
-        c = parsed(api(*core, fp_send + R"(PNA STATION CARD 1\nSTATION STA-A\nFP 3MC4 ABCD EFGH JKLM\nEND\n"})"));
-        CHECK(okv(c));
-        if (okv(c)) core->cancel(str(c, "id"), &err);
-        const std::string bare_fp = api(*core, fp_send + R"(FP 3MC4 ABCD EFGH JKLM"})");
-        CHECK(!okv(parsed(bare_fp)) && contains(bare_fp, "Text looks like it holds a frequency."));
-        // A startup bundle names its signer's fingerprint on its SIGNER line,
-        // and a later part can carry the card's FP line without the card head:
-        // both go. A SIGNER line outside a bundle is still refused.
-        c = parsed(api(*core, fp_send + R"(PNA STARTUP BUNDLE 1\nBY STA-A\nSIGNER STA-A 3MC4 ABCD EFGH JKLM\nEND BUNDLE\n"})"));
-        CHECK(okv(c));
-        if (okv(c)) core->cancel(str(c, "id"), &err);
-        c = parsed(api(*core, fp_send + R"(PART 2 OF 2 PNA BUNDLE ABCD2345\nSELF 0123\nFP 3MC4 ABCD EFGH JKLM\nEND\nEND BUNDLE\nEND PART 2 OF 2\n"})"));
-        CHECK(okv(c));
-        if (okv(c)) core->cancel(str(c, "id"), &err);
-        const std::string bare_signer = api(*core, fp_send + R"(SIGNER STA-A 3MC4 ABCD EFGH JKLM"})");
-        CHECK(!okv(parsed(bare_signer)) && contains(bare_signer, "Text looks like it holds a frequency."));
-        const std::string after_bundle =
-            api(*core, fp_send + R"(PNA STARTUP BUNDLE 1\nEND BUNDLE\nSIGNER STA-A 3MC4 ABCD EFGH JKLM"})");
-        CHECK(!okv(parsed(after_bundle)) && contains(after_bundle, "Text looks like it holds a frequency."));
-        // A member handout sent as a message (handout_import takes one by id)
-        // names its keymasters and members by fingerprint: those lines go. The
-        // same lines outside a handout are still refused.
-        c = parsed(api(*core, fp_send + R"(PNA MEMBER HANDOUT 1\nNET PRACTICE NET\nFOR STA-B\nBY STA-A\n)"
-                                        R"(KEYMASTER STA-A 3MC4 ABCD EFGH JKLM\nMEMBER STA-B 47HZ ABCD EFGH JKLM\nEND HANDOUT\n"})"));
-        CHECK(okv(c));
-        if (okv(c)) core->cancel(str(c, "id"), &err);
-        for (const char* line : {"KEYMASTER STA-A 3MC4 ABCD EFGH JKLM", "MEMBER STA-B 47HZ ABCD EFGH JKLM"}) {
-            const std::string bare = api(*core, fp_send + line + R"("})");
-            CHECK(!okv(parsed(bare)) && contains(bare, "Text looks like it holds a frequency."));
+        // Text that reads as a frequency is message text: it is sent, and
+        // queued as written.
+        const std::string text_send = R"({"cmd":"compose_send","service":"mars","to_station":"STA-B",)"
+                                      R"("template":"FREE_FORM","procedure":"ACP127_PLAINDRESS","prec":"R",)"
+                                      R"("routing":"STA-B","to":"STA-B","text":")";
+        for (const char* text : {"MEET ON 10.000 MHZ", "DIAL 12345.0", "FP 3MC4 ABCD EFGH JKLM"}) {
+            c = parsed(api(*core, text_send + text + R"("})"));
+            CHECK(okv(c));
+            if (!okv(c)) continue;
+            auto m = core->get(str(c, "id"));
+            CHECK(m && contains(m->body, text));
+            core->cancel(str(c, "id"), &err);
         }
-        const std::string after_handout = api(
-            *core, fp_send + R"(PNA MEMBER HANDOUT 1\nEND HANDOUT\nKEYMASTER STA-A 3MC4 ABCD EFGH JKLM"})");
-        CHECK(!okv(parsed(after_handout)) && contains(after_handout, "Text looks like it holds a frequency."));
         // Where the amateur address is the keypair's call, amateur stays signed.
         write(gale / "amateur/own_address.txt", "STA-A\n");
         c = parsed(api(*core, R"({"cmd":"compose_send","service":"amateur","to_station":"TEST-HM1",)" + comspot + "}"));
