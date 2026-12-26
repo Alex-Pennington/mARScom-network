@@ -11,6 +11,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   suite:
-    uses: Alex-Pennington/mARScom/.github/workflows/suite.yml@main
+    uses: Alex-Pennington/mARScom/.github/workflows/suite.yml@ci/harness-on-pr-1226
     with:
       repo: network
+      index-ref: ci/harness-on-pr-1226
