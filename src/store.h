@@ -49,6 +49,9 @@ struct Message {
     std::string link;     // "plain": sent as the text alone (PLAIN); "" the station's link format
     // True until this exact controller-mode recovery is also heard on live SIS.
     bool scanner_only = false;
+    // The rules module that wrote or read it (msg_form.h); "" for a row older
+    // than the column, or one with no service.
+    std::string module;
 };
 
 // One line of the event log (events table rowid is its number).
@@ -76,6 +79,9 @@ public:
     ~Store();
     Store(const Store&) = delete;
     Store& operator=(const Store&) = delete;
+
+    // The rules module of a service by name, for a row inserted with none.
+    std::function<std::string(const std::string& world)> module_of;
 
     // Next sequence number for this station's message ids.
     int64_t next_seq();

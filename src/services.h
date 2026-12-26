@@ -9,8 +9,8 @@
 //    anyone but its owner, is not root's (unless the caller lifts that for a
 //    test stand), or fails the format: version 1, `service` equal to the file's
 //    stem, a name of 1 to 16 of a-z, 0-9 and -, starting with a letter and never
-//    "both", every column written out (but messages.formats, messages.originator_prefix and
-//    messages.channel_designator, which are optional), no unknown key, each
+//    "both", every column written out (but messages.formats, messages.originator_prefix,
+//    messages.channel_designator and messages.module, which are optional), no unknown key, each
 //    value of its type.
 //    The other files still load.
 //  - a service is valid when it has a table. A name with none is refused with
@@ -49,6 +49,9 @@ struct Service {
     // Optional (absent: ""). The service's identity on a composed message:
     std::string originator_prefix;             // messages.originator_prefix: before $CALL on FM and MSGID
     std::string channel_designator;            // messages.channel_designator: the letters after VZCZC
+    // Optional (absent: ""). messages.module: the rules module that holds this
+    // service's message form, digest and cipher; "acp" is ACP as written.
+    std::string module;
     std::vector<std::string> waveforms;        // radio.waveforms
     std::vector<std::string> voice_modes;      // optional radio.voice_modes
     std::vector<std::string> payload_modes;    // optional radio.payload_modes
