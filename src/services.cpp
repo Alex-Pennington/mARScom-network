@@ -65,7 +65,9 @@ const std::vector<std::pair<const char*, std::vector<Col>>>& groups() {
           // channel_designator: the three letters after VZCZC (ACP 127(G) para
           // 112.a, "Station and Channel Designator"; para 202.c.(1), the TI).
           {"originator_prefix", K::OptStr},
-          {"channel_designator", K::OptStr}}},
+          {"channel_designator", K::OptStr},
+          // The rules module of this service (Apps, sdk/pna_form.h). Optional.
+          {"module", K::OptStr}}},
         {"receive",
          {{"scan_plan", K::StrOrNull},
           {"schedule_source", K::StrOrNull},
@@ -292,6 +294,11 @@ bool parse_service_table(const std::string& stem, const std::string& text, Servi
         static const std::regex chan("^[A-Z]{3}$");
         if (!s.channel_designator.empty() && !std::regex_match(s.channel_designator, chan))
             return fail("messages.channel_designator is not three capital letters");
+    }
+    if (const auto* module = msgs.get("module")) {
+        static const std::regex name("^[a-z0-9-]{1,32}$");
+        if (!std::regex_match(module->s, name)) return fail("messages.module is not 1 to 32 of a-z, 0-9 and -");
+        s.module = module->s;
     }
     s.waveforms = strs(*radio.get("waveforms"));
     if (const auto* modes = radio.get("payload_modes")) s.payload_modes = strs(*modes);

@@ -178,7 +178,9 @@ public:
 
     // The service tables (services.h). Set before start(); none: every
     // service is refused.
-    void set_services(std::shared_ptr<const Services> s) { std::atomic_store(&services_, std::move(s)); }
+    void set_services(std::shared_ptr<const Services> s);
+    // The service received traffic is now heard in, or null.
+    const Service* rx_policy() const;
     const Services* services() const override { return std::atomic_load(&services_).get(); }
     std::shared_ptr<const Services> services_ptr() const { return std::atomic_load(&services_); }
 
