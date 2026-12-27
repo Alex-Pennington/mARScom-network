@@ -104,7 +104,7 @@ std::string Core::admit(const std::string& to, char prec, const std::string& bod
     std::shared_ptr<const Services> tables = std::atomic_load(&services_);
     if (const Service* sv = tables ? tables->find(rt.service) : nullptr) {
         if (o.enciphered && !sv->encryption)
-            return fail("refused: the " + rt.service + " service carries no enciphered traffic");
+            return fail("refused: the " + shown_service(rt.service) + " service carries no enciphered traffic");
         if (std::string why = compose::format_refusal(o.format, *sv); !why.empty())
             return fail("refused: " + why);
     }
@@ -127,7 +127,7 @@ std::string Core::admit(const std::string& to, char prec, const std::string& bod
     m.body = body;
     m.state = held ? "held" : "queued";
     const auto event = without_dial_tags(std::string(held ? "held " : "queued ") + prec_name(prec) +
-        " for " + to + " (" + m.world + (m.channel.empty() ? std::string() : ", channel " + m.channel) + ")");
+        " for " + to + " (" + shown_service(m.world) + (m.channel.empty() ? std::string() : ", channel " + m.channel) + ")");
     std::lock_guard<std::mutex> g(mu_);
     if (!o.resend_of.empty()) {
         auto original = store_.get(o.resend_of);
@@ -243,7 +243,7 @@ std::string Core::own_file(const Service& sv, const sv::Paths& p) const {
 
 std::string Core::service_address(const std::string& service, std::string* why) const {
     auto none = [&](const std::string& what) {
-        if (why) *why = "the " + service + " service has no address of its own: " + what;
+        if (why) *why = "the " + shown_service(service) + " service has no address of its own: " + what;
         return std::string();
     };
     std::shared_ptr<const Services> tables = std::atomic_load(&services_);
@@ -290,7 +290,7 @@ std::string Core::call_service(const std::string& call, std::string* why) const 
     if (c.empty() || is_broadcast(c)) return "";
     if (ops_)
         if (auto e = ops_->book_find(c); e && !e->world.empty()) {
-            if (why) *why = "the station book has " + e->name + " in the " + e->world + " service";
+            if (why) *why = "the station book has " + e->name + " in the " + shown_service(e->world) + " service";
             return e->world;
         }
     std::shared_ptr<const Services> s = std::atomic_load(&services_);
@@ -321,7 +321,7 @@ std::string Core::station_refusal(const std::string& call, const std::string& mo
     std::shared_ptr<const Services> s = std::atomic_load(&services_);
     const Service* sv = s ? s->find(svc) : nullptr;
     if (sv && table_allows(*sv, mode)) return "";
-    return call + " is a station of the " + svc + " service (" + why + "), whose table allows no " + mode_words(mode);
+    return call + " is a station of the " + shown_service(svc) + " service (" + why + "), whose table allows no " + mode_words(mode);
 }
 
 std::string Core::auto_refusal(const std::string& call, const std::string& service, const std::string& mode) const {
@@ -329,11 +329,11 @@ std::string Core::auto_refusal(const std::string& call, const std::string& servi
     std::shared_ptr<const Services> s = std::atomic_load(&services_);
     const Service* sv = s ? s->find(service) : nullptr;
     if (!sv) return no_table(service);
-    if (!service_on(service)) return "the " + service + " service is off on this station";
-    if (!table_allows(*sv, mode)) return "the " + service + " service's table allows no " + mode_words(mode);
+    if (!service_on(service)) return "the " + shown_service(service) + " service is off on this station";
+    if (!table_allows(*sv, mode)) return "the " + shown_service(service) + " service's table allows no " + mode_words(mode);
     std::string why;
     const std::string theirs = call_service(call, &why);
     if (!theirs.empty() && theirs != service)
-        return call + " is a station of the " + theirs + " service (" + why + "), not of the " + service + " service";
+        return call + " is a station of the " + shown_service(theirs) + " service (" + why + "), not of the " + shown_service(service) + " service";
     return station_refusal(call, mode);
 }

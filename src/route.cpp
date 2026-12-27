@@ -68,21 +68,21 @@ Route resolve_route(const Services* services, const RouteAsk& ask, const Lookup&
         return r;
     }
     if (ask.on ? !ask.on->count(svc) : !services->find(svc)->worked) {
-        Route r = refused("refused: the " + svc + " service is off on this station");
+        Route r = refused("refused: the " + shown_service(svc) + " service is off on this station");
         r.no_table = true;  // it waits, and goes when the service is turned on
         return r;
     }
 
     if (!dest.empty() && dest != svc)
-        return refused("refused: crossing: " + an(svc) + " message to " + an(dest) + " station (" +
+        return refused("refused: crossing: " + an(shown_service(svc)) + " message to " + an(shown_service(dest)) + " station (" +
                        (dest_name.empty() ? to : dest_name) + ")");
     if (!ask.route_service.empty() && ask.route_service != svc)
-        return refused("refused: crossing: " + an(svc) + " message on " + an(ask.route_service) + " route");
+        return refused("refused: crossing: " + an(shown_service(svc)) + " message on " + an(shown_service(ask.route_service)) + " route");
     if (!ask.channel.empty()) {
         auto c = plan ? plan(ask.channel) : std::nullopt;
         if (!c) return refused("refused: no channel " + ask.channel + " in the channel plan");
         if (c->world != svc)
-            return refused("refused: crossing: " + an(svc) + " message on " + an(c->world) + " channel (" + c->name +
+            return refused("refused: crossing: " + an(shown_service(svc)) + " message on " + an(shown_service(c->world)) + " channel (" + c->name +
                            ")");
     }
     Route r;

@@ -96,6 +96,10 @@ private:
     std::map<std::string, Service> by_name_;
 };
 
+// The name a sentence for a person gives a service: the display_name of its
+// loaded table when that is another word than the id, else the id as it is.
+// Never for a field, a key, a file name or anything on the air.
+std::string shown_service(const std::string& id);
 // "no table for service `NAME`" (an empty name: "no service named").
 std::string no_table(const std::string& name);
 // A service name's shape: 1 to 16 of a-z, 0-9 and -, a letter first, not "both".

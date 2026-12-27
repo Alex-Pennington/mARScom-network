@@ -551,6 +551,9 @@ public:
     void set_poll_ms(int ms);
     // Why a standing mode may not go on in a service ("" when it may): its
     // table's automatic_modes, and the service worked (set by the core).
+    // The name a note or an error gives a service (the core's shown_service).
+    // Set before use; unset, the id as it is.
+    void set_shown(std::function<std::string(const std::string&)> f) { shown_ = std::move(f); }
     void set_standing_check(std::function<std::string(const std::string&, const std::string&)> f) {
         allow_standing_ = std::move(f);
     }
@@ -563,6 +566,7 @@ public:
 
 private:
     std::function<std::string(const std::string&, const std::string&)> allow_standing_;
+    std::function<std::string(const std::string&)> shown_ = [](const std::string& id) { return id; };
 
     GaleKeyReply ask(const std::string& request);
     // Through around_. sha256: link = controller, the operator's y; the frame's

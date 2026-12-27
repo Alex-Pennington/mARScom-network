@@ -748,7 +748,7 @@ GaleKey::Prepared GaleKey::prepare(const KeyItem& it) {
     p.prepare_id = h.id;
     p.expires_s = static_cast<int>(life);
     p.confirm = w.str();
-    note(it.msg_id, "the controller prepared " + it.burst + " (" + it.service + ") on " + it.channel +
+    note(it.msg_id, "the controller prepared " + it.burst + " (" + shown_(it.service) + ") on " + it.channel +
                         " for the operator's y");
     return p;
 }
@@ -767,7 +767,7 @@ GaleKey::Prepared GaleKey::prepare_standing(const std::string& mode, const std::
     }
     if (std::string why = allow_standing_ ? allow_standing_(mode, service) : std::string("no service tables");
         !why.empty()) {
-        p.error = "service " + no_frequency(service) + ": " + why;
+        p.error = "service " + no_frequency(shown_(service)) + ": " + why;
         return p;
     }
     // Also with link = controller: a grant carries the token of gale-key's
@@ -793,7 +793,7 @@ GaleKey::Prepared GaleKey::prepare_standing(const std::string& mode, const std::
     if (controller_busy(r)) {
         p.error = "the controller refused: " + no_frequency(r.reason) + " (asked " + std::to_string(busy + 1) +
                   " times: gale-key is keying): ask again once the key is down";
-        note("", "standing " + mode + " (" + service + ") not prepared: the controller answered " +
+        note("", "standing " + mode + " (" + shown_(service) + ") not prepared: the controller answered " +
                      no_frequency(r.reason) + " for " + std::to_string(static_cast<int>(kBusyInlineS)) + " s");
         return p;
     }
@@ -843,7 +843,7 @@ GaleKey::Prepared GaleKey::prepare_standing(const std::string& mode, const std::
     p.prepare_id = h.id;
     p.expires_s = static_cast<int>(life);
     p.confirm = w.str();
-    note("", "the controller prepared standing " + mode + " (" + service + ") for the operator's y");
+    note("", "the controller prepared standing " + mode + " (" + shown_(service) + ") for the operator's y");
     return p;
 }
 
@@ -1027,7 +1027,7 @@ GaleKeyReply GaleKey::key(const Held& h) {
     if (sis_) {
         // The y's sha256 goes with it: the bytes submitted are the bytes checked.
         GaleKeyReply r = send_key(h.item, "", h.sha256);
-        note(h.item.msg_id, "handed " + h.item.burst + " (" + h.item.service + ") to the station controller on SAP 13 " +
+        note(h.item.msg_id, "handed " + h.item.burst + " (" + shown_(h.item.service) + ") to the station controller on SAP 13 " +
                                 "on the operator's y, for " + h.item.channel + ": " +
                                 (r.reached ? std::string("its SIS answer decides") : no_frequency(r.reason)));
         return r;
@@ -1388,7 +1388,7 @@ GaleKeyReply GaleKey::key_standing_now(const KeyItem& it, const std::string& mod
         return not_reached("receipt belongs to an expired machine grant");
     if (sis_) {
         GaleKeyReply r = send_key(it, "", "", mode);
-        note(it.msg_id, "handed " + it.burst + " (" + it.service + ") to the station controller on SAP 14 under standing " +
+        note(it.msg_id, "handed " + it.burst + " (" + shown_(it.service) + ") to the station controller on SAP 14 under standing " +
                             mode + ": " +
                             (r.reached ? std::string("its SIS answer decides")
                                        : no_frequency(r.reason) + "; not handed down, it stays written"));
@@ -1893,7 +1893,7 @@ std::string GaleKey::send_channel(const std::string& service, std::string* why) 
                 w = no_frequency(text_of(e, "why"));
                 break;
             }
-    if (why) *why = w.empty() ? "no channel for service " + service : w;
+    if (why) *why = w.empty() ? "no channel for service " + shown_(service) : w;
     return "";
 }
 
@@ -1958,7 +1958,7 @@ GaleKey::Prepared GaleKey::prepare_sis(const KeyItem& it) {
     p.prepare_id = h.id;
     p.expires_s = static_cast<int>(kGaleKeyTokenS);
     p.confirm = w.str();
-    note(it.msg_id, it.burst + " (" + it.service + ") on " + ch + " waits for the operator's y");
+    note(it.msg_id, it.burst + " (" + shown_(it.service) + ") on " + ch + " waits for the operator's y");
     return p;
 }
 
