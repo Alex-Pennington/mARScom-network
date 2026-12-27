@@ -1,7 +1,7 @@
 {
   "version": 1,
   "service": "mars",
-  "display_name": "MARS (test fixture)",
+  "display_name": "MARS",
   "worked": true,
   "transmit": true,
   "radio": {

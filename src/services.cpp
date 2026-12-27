@@ -6,6 +6,8 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <strings.h>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -18,6 +20,10 @@ namespace fs = std::filesystem;
 namespace {
 
 bool (*format_validator)(const std::string&) = nullptr;
+
+// shown_service's names, from the tables last read.
+std::mutex names_mu;
+std::map<std::string, std::string> names;
 
 // The column kinds of docs/services.md, "The columns".
 // There is no sideband column: all digital traffic is USB, and a table that
@@ -213,6 +219,12 @@ bool Service::core_sends_automatic() const {
     return std::any_of(automatic_modes.begin(), automatic_modes.end(), [](const std::string& m) { return m != "ale" && m != "ale_follow_on"; });
 }
 
+std::string shown_service(const std::string& id) {
+    std::lock_guard<std::mutex> lock(names_mu);
+    auto it = names.find(id);
+    return it == names.end() || ::strcasecmp(it->second.c_str(), id.c_str()) == 0 ? id : it->second;
+}
+
 std::string no_table(const std::string& name) {
     if (name.empty()) return "no service named";
     return "no table for service `" + (valid_service_name(name) ? name : std::string("(not a service name)")) + "`";
@@ -323,8 +335,11 @@ std::shared_ptr<Services> Services::from_texts(const std::map<std::string, std::
     for (auto& [stem, text] : files) {
         Service s;
         std::string why;
-        if (parse_service_table(stem, text, s, &why)) out->by_name_[s.name] = s;
-        else if (refused) refused->push_back(stem + ".json refused: " + why);
+        if (parse_service_table(stem, text, s, &why)) {
+            out->by_name_[s.name] = s;
+            std::lock_guard<std::mutex> lock(names_mu);
+            names[s.name] = s.display_name;
+        } else if (refused) refused->push_back(stem + ".json refused: " + why);
     }
     return out;
 }

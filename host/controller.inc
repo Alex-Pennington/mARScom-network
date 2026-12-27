@@ -1,12 +1,13 @@
 void Core::set_gale_key(std::shared_ptr<GaleKey> g) {
     gk_ = std::move(g);
     if (!gk_) return;
+    gk_->set_shown(shown_service);
     gk_->set_standing_check([this](const std::string& mode, const std::string& service) -> std::string {
         std::shared_ptr<const Services> s = std::atomic_load(&services_);
         const Service* sv = s ? s->find(service) : nullptr;
         if (!sv) return no_table(service);
         if (!sv->allows(mode)) return "its table allows no automatic mode " + mode;
-        if (!service_on(service)) return "the " + service + " service is off on this station";
+        if (!service_on(service)) return "the " + shown_service(service) + " service is off on this station";
         return "";
     });
     gk_->set_log([this](const std::string& id, const std::string& text) {
@@ -37,8 +38,8 @@ void Core::set_gale_key(std::shared_ptr<GaleKey> g) {
         std::lock_guard<std::mutex> lk(mu_);
         guarded("reception", [&] {
             put_reception(sha256, r,
-                          r.report == "controller" ? "from the station controller's status for " + service
-                                                   : "no report from the station controller for " + service);
+                          r.report == "controller" ? "from the station controller's status for " + shown_service(service)
+                                                   : "no report from the station controller for " + shown_service(service));
         });
     });
 }
@@ -311,9 +312,12 @@ void Core::key_automatic() {
 void Core::no_grant_for(const std::string& service, const std::string& why) {
     // station-controller.md, part 3: "With none granted, the message is
     // rejected: \"no standing grant for service S\"". Its gate is per service.
-    if (!sis_link() || service.empty() || why.rfind("no standing grant for service " + service, 0) != 0) return;
+    // The controller words the service as its table shows it, or by the id.
+    if (!sis_link() || service.empty() || (why.rfind("no standing grant for service " + service, 0) != 0 &&
+                                           why.rfind("no standing grant for service " + shown_service(service), 0) != 0))
+        return;
     for (auto& mode : gk_->forget_service(service))
-        log("", "standing " + mode + " OFF: the station controller holds no grant for service " + service +
+        log("", "standing " + mode + " OFF: the station controller holds no grant for service " + shown_service(service) +
                     " any more; the operator's y turns it on again");
 }
 

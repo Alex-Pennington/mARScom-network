@@ -110,6 +110,10 @@ int main() {
     std::shared_ptr<const pna::Services> svc = pna::Services::load(tables.string(), so, &refused);
     CHECK(refused.empty() && svc->valid("drill") && svc->valid("spare") && !svc->valid("nosuch"));
 
+    // A sentence for a person: the table's name when it is another word.
+    CHECK(pna::shown_service("drill") == "Drill net");
+    CHECK(pna::shown_service("amateur") == "amateur" && pna::shown_service("nosuch") == "nosuch");
+
     // A table missing a column the loader requires is refused whole.
     {
         std::string t = replace_all(third_table("broken", true), ",\n    \"names_private\": true", "");
@@ -467,7 +471,7 @@ int main() {
     const std::string sent = core->submit("TEST-DR1", 'R', "A DRILL MESSAGE", &err, pna::SendOpts::in("drill", "", "PLAIN"));
     CHECK(!sent.empty() && core->get(sent) && core->get(sent)->world == "drill");
     CHECK(core->submit("TEST-HM1", 'R', "ACROSS", &err, pna::SendOpts::in("drill", "", "PLAIN")).empty() &&
-          contains(err, "crossing") && contains(err, "drill") && contains(err, "amateur"));
+          contains(err, "crossing") && contains(err, "Drill net") && contains(err, "amateur"));
     CHECK(core->submit("TEST-DR1", 'R', "ACROSS", &err, pna::SendOpts::in("mars")).empty() && contains(err, "crossing"));
     CHECK(core->submit("TEST-DR1", 'R', "ON ITS CHANNEL", &err, pna::SendOpts::in("drill", "DR1", "PLAIN")).size() > 0);
     // Its formats are not its table's list: every plain format goes, and a
@@ -477,7 +481,7 @@ int main() {
         pna::SendOpts cod = pna::SendOpts::in("drill", "", "ACP127_CODRESS");
         cod.enciphered = false;
         CHECK(core->submit("TEST-DR1", 'R', "X", &err, cod).empty() &&
-              contains(err, "ACP127_CODRESS is enciphered by definition; the drill service is locked to plaintext"));
+              contains(err, "ACP127_CODRESS is enciphered by definition; the Drill net service is locked to plaintext"));
     }
     // No automatic mode: its table lists none.
     CHECK(contains(core->auto_refusal("TEST-DR1", "drill", "routing"), "allows no automatic mode routing"));
@@ -487,7 +491,7 @@ int main() {
     CHECK(okv(v) && names(v, "turned_off", "drill") && !names(v, "services", "drill"));
     CHECK(!core->service_on("drill"));
     CHECK(core->submit("TEST-DR1", 'R', "WHILE OFF", &err, pna::SendOpts::in("drill", "", "PLAIN")).empty() &&
-          contains(err, "the drill service is off on this station"));
+          contains(err, "the Drill net service is off on this station"));
     v = parsed(api(*core, R"({"cmd":"services_list"})"));
     CHECK(entry(v, "drill") && !bl(*entry(v, "drill"), "worked") && bl(*entry(v, "drill"), "can_turn_on"));
     CHECK(!names(v, "worked", "drill") && ops->book_get("DRILL ONE"));
