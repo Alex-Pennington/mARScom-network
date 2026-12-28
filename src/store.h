@@ -188,7 +188,7 @@ public:
     std::string link_format(const std::string& station);
     std::vector<std::pair<std::string, std::string>> link_formats();
 
-    // A named flag in the meta table (EMCON survives a restart).
+    // A named flag in the meta table.
     void set_flag(const std::string& key, bool v);
     bool flag(const std::string& key);
     QueueCounts counts();

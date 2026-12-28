@@ -129,9 +129,9 @@ int main() {
     b.set_services(test_services());
     Core c(on_mars_link(CoreConfig{"AAR7ZZ", (dir / "c.db").string(), 3, 1, true}), std::move(mc));
     c.set_services(test_services());
-    a.start();
-    b.start();
-    c.start();
+    start_released(a);
+    start_released(b);
+    start_released(c);
     std::string e;
     CHECK(c.set_link_format("AAM499", "plain", &e));
     bbs::Engine& bbs_a = bbs::engine(a);

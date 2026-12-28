@@ -67,7 +67,7 @@ bool Core::key_checks(const Store::KeyRow& r, std::string* error, const std::str
     // the channel's services are one.
     if (Route rt = route_for(r.world.empty() ? std::string("(none)") : r.world, r.dst, ch); !rt.ok)
         return fail("not keyed: " + rt.refusal);
-    if (emcon_) return fail("EMCON is on: nothing is handed to the controller until it is off");
+    if (emcon_.on()) return fail("EMCON is on: nothing is handed to the controller until it is off");
     return true;
 }
 
@@ -229,7 +229,7 @@ void Core::key_answers(bool machine_on) {
                 auto x = answer_bursts_.find(it.burst);
                 if (x == answer_bursts_.end()) return false;
                 x->second.queued = false;
-                if (emcon_ || x->second.asked || !auto_refusal(x->second.dst, x->second.world, "machine").empty())
+                if (emcon_.on() || x->second.asked || !auto_refusal(x->second.dst, x->second.world, "machine").empty())
                     return false;
                 if (it.machine_epoch && gk_->machine_epoch(it.service) != it.machine_epoch) return false;
                 // The route function again, as it goes.
@@ -261,7 +261,7 @@ void Core::key_answers(bool machine_on) {
 void Core::key_automatic() {
     if (!gk_) return;
     gk_->held();  // y dialogs past gale-key's 120 s are dropped here, even if never touched again
-    if (emcon_) return;
+    if (emcon_.on()) return;
     const std::vector<std::string> on = gk_->standing();
     key_answers(std::find(on.begin(), on.end(), "machine") != on.end());
     if (on.empty()) return;

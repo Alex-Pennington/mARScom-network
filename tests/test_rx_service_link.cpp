@@ -146,6 +146,14 @@ static void pair_hears_in_its_service(const fs::path& dir, const std::string& ta
     }
     const uint16_t a_port = port, b_port = static_cast<uint16_t>(port + 1);
     CHECK(wait_for([&] { return has(api(a_port, "status"), "\"ok\":true") && has(api(b_port, "status"), "\"ok\":true"); }));
+    // Each core starts in EMCON: the operator's y, by the CLI as he gives it.
+    for (uint16_t p : {a_port, b_port}) {
+        const std::string q = api(p, "emcon on=N"), key = "\"prepare_id\":\"";
+        CHECK(has(q, "\"emcon\":true") && has(q, key));
+        if (!has(q, key)) continue;
+        const std::string id = q.substr(q.find(key) + key.size(), 16);
+        CHECK(has(api(p, "emcon on=N confirm=Y prepare_id=" + id), "\"emcon\":false"));
+    }
     const std::string sent =
         api(a_port, "send to=TEST-LB service=mars 'body=TEST-LB-CM DE TEST-LA-CM // HEARD IN ITS SERVICE // 1200Z K'");
     CHECK(has(sent, "\"ok\":true"));

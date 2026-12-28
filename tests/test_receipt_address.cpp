@@ -237,8 +237,8 @@ int main() {
         CHECK(a.service_address(FR) == a_fr && a.service_address(PL) == a_pl);
         CHECK(a_fr != kA.call && a_pl != kA.call);
         CHECK(m.service_address(FR) == kM.call);
-        a.start();
-        m.start();
+        start_released(a);
+        start_released(m);
 
         // A sends framed: M's ACK and M's receipt come back, and A matches each.
         auto [a1, a1_at_m] = send_in(a, m, FR, a_fr, kM.call, "0021", "FR FROM A");
@@ -320,8 +320,8 @@ int main() {
         a.set_services(two);
         h.set_services(pl_only);
         CHECK(h.service_address(PL) == kH.call);
-        a.start();
-        h.start();
+        start_released(a);
+        start_released(h);
         CHECK(a.set_link_format(kH.call, "plain", &e) && h.set_link_format(a_pl, "plain", &e));
 
         // A sends: H's receipt comes back, and A matches it.
@@ -366,8 +366,8 @@ int main() {
         auto book = std::make_shared<Ops>(a.station(), ca.db_path);
         CHECK(book->book_put(peer, &e) && book->book_put(other, &e));
         a.set_ops(book);
-        a.start();
-        h.start();
+        start_released(a);
+        start_released(h);
 
         // A receipt line heard at A from `from`, naming `by` as the receiving
         // station. H's modem carries every one: A reads the sender in the text.

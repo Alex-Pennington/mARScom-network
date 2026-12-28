@@ -223,8 +223,8 @@ static void test_api(const fs::path& dir) {
     auto opsa = std::make_shared<Ops>("NCS-A", adb);
     a.set_ops(opsa);
     b.set_ops(std::make_shared<Ops>("STA-B", bdb));
-    a.start();
-    b.start();
+    start_released(a);
+    start_released(b);
 
     // The book: a tactical name for STA-B with its RI, STA-C, and a collective.
     CHECK(ok(call(a, {{"cmd", "book_put"}, {"world", "mars"}, {"name", "IRONSIDE"}, {"call", "STA-B"}, {"ri", "RXXXB"}})));

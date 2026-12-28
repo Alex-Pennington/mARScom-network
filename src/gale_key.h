@@ -472,6 +472,9 @@ public:
         bool standing_on(const std::string& mode);
         uint64_t machine_epoch(const std::string& service);
     std::vector<std::string> standing();
+    // Every standing grant that may be on, as (mode, service): the core's own,
+    // and those the controller reported last (it can outlive a core).
+    std::vector<std::pair<std::string, std::string>> standing_services();
 
     // An automatic key under a standing grant (control automatic), run on this
     // object's own thread. There, claim is called first and the key is sent

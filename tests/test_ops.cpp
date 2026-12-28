@@ -114,8 +114,8 @@ int main() {
     opsa->set_clock(clock);
     a.set_ops(opsa);
     b.set_ops(std::make_shared<Ops>("STA-B", bdb));
-    a.start();
-    b.start();
+    start_released(a);
+    start_released(b);
 
     // Address book: import, with a personal column dropped.
     std::string csv =

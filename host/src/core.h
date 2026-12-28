@@ -376,9 +376,16 @@ public:
     void on_log(std::function<void(const std::string&)> fn) { log_fn_ = std::move(fn); }
 
     // Transmit hold (EMCON): nothing goes on the air, ACKs included, until
-    // it is turned off. Kept across a restart.
-    void set_emcon(bool on) override;
+    // the operator releases it. On at each start, whatever it was before
+    // (emcon.h).
+    void emcon_on() override;
     bool emcon() override;
+    std::string emcon_cause() override;
+    // The automatic modes a layer above has on by its settings (the BBS). Read
+    // for the question a release asks, never with mu_ held. Null: none.
+    void set_setting_modes(std::function<std::vector<EmconMode>()> f);
+    EmconAsk emcon_ask() override;
+    bool release_emcon(const std::string& prepare_id, EmconAsk* now) override;
     // The operator's hand on the queue. Each returns false with *error when
     // the message isn't one of ours or isn't in a state it can leave.
     bool cancel(const std::string& id, std::string* error,     // not while on the air
@@ -552,7 +559,11 @@ private:
     bool on_air_orderwire_ = false;
     bool on_air_plain_ = false;        // ... as bare text, no PNA1 frame
     std::string written_burst_;        // the send ended as this outbox file, not on the air yet
-    bool emcon_ = false;
+    EmconHold emcon_;
+    std::mutex setting_modes_mu_;  // taken before mu_
+    std::function<std::vector<EmconMode>()> setting_modes_;
+    std::vector<EmconMode> setting_modes();
+    EmconAsk emcon_facts_locked(std::vector<EmconMode> modes);
     std::chrono::steady_clock::time_point last_air_{};    // last send done or byte heard
     std::string loose_;                                   // bare text not yet cut into messages
     std::chrono::steady_clock::time_point last_loose_{};

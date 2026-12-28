@@ -102,8 +102,8 @@ int main() {
     cy.own_address_files["amateur"] = (dir / "TEST-AMY-own.txt").string();
     Core y(cy, std::move(my));
     y.set_services(test_services());
-    x->start();
-    y.start();
+    start_released(*x);
+    start_released(y);
 
     // ---- a COMSPOT in ACP 127 form, sent in the link format (PNA1) ----
     const std::string comspot =
@@ -121,7 +121,7 @@ int main() {
     }
 
     // EMCON holds the receipt queued, so it is live across the restart below.
-    x->set_emcon(true);
+    x->emcon_on();
 
     // ---- K: a receipt is queued, whatever became of the frame ACK ----
     JsonValue q = call(*x, {{"cmd", "qsl"}, {"id", id}, {"send", "Y"}});
@@ -155,7 +155,7 @@ int main() {
         LoopbackModem::connect(*mx2, *yraw);
         x = std::make_unique<Core>(cx, std::move(mx2));
         x->set_services(test_services_with_amateur_key_policy());
-        x->start();
+        x->start();  // in EMCON, as each start
     }
     CHECK(x->emcon() && x->get(r1) && x->get(r1)->state == "queued");
     already(*x, r1);
@@ -169,7 +169,7 @@ int main() {
     const std::string r2 = str(q2, "out_id");
     CHECK(flag(q2, "sent") && !r2.empty() && r2 != r1);
     // Sent on the air, it still counts.
-    x->set_emcon(false);
+    release_emcon(*x);
     CHECK(wait_for([&] { auto m = x->get(r2); return m && (m->state == "sent" || m->state == "acked"); }));
     already(*x, r2);
 
@@ -267,7 +267,7 @@ int main() {
         CHECK(picked(p, heard) && picked(p, heard2) && picked(p, garbled) && picked(p, bare));
     }
     // Its receipt queued (and the QSL mark set), it is owed nothing.
-    x->set_emcon(true);
+    x->emcon_on();
     CHECK(flag(call(*x, {{"cmd", "qsl"}, {"id", owed}, {"send", "Y"}}), "sent"));
     age();
     CHECK(picked(call(*x, {{"cmd", "purge"}, {"dry_run", "Y"}, {"days", "1"}}), owed));

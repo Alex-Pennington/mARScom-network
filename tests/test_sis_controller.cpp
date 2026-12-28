@@ -493,7 +493,7 @@ struct Station {
     std::atomic<double> now{1000.0};
 
     Station(const fs::path& d, const fs::path& sock_dir, const std::function<void(SisLinkConfig&)>& tweak = {},
-            int ack_timeout_s = 600)
+            int ack_timeout_s = 600, bool released = true)
         : dir(d) {
         fs::create_directories(dir);
         gc.frames_only = true;
@@ -535,6 +535,7 @@ struct Station {
         gk->set_sis(link);
         core->set_gale_key(gk);
         core->start();
+        if (released) release_emcon(*core);
     }
     ~Station() {
         bbs::stop(*core);
@@ -688,7 +689,7 @@ static void capture_admission(const fs::path& base) {
     {
         Station s(base / "cuts", base);
         bound(s);
-        s.core->set_emcon(true);
+        s.core->emcon_on();
         const std::string broken = "chat|TST|AAA DE FARSTN // INCOMPLETE";
         for (int i = 0; i < 3; ++i) {
             const std::string n = std::to_string(i);
@@ -715,7 +716,7 @@ static void capture_admission(const fs::path& base) {
         // live copy supplies it, for both a PNA1 frame and CP chat.
         Station s(base / "no-service", base);
         bound(s);
-        s.core->set_emcon(true);
+        s.core->emcon_on();
         const auto data = frame("EMPTY-SVC", "KNOWN");
         const std::string chat = "chat|NOCHANNEL|AAA DE FARSTN // HOW COPY // K 24-0202Z";
         capture(s, "pna", data, false);
@@ -740,7 +741,7 @@ static void capture_admission(const fs::path& base) {
     {
         Station s(base / "corrupt", base);
         bound(s);
-        s.core->set_emcon(true);
+        s.core->emcon_on();
         auto damaged = frame("BAD", "DAMAGED BODY");
         damaged[damaged.size() - 4] ^= 1;
         const auto mixed = damaged + damaged + frame("GOOD", "INTACT BODY");
@@ -785,7 +786,7 @@ static void capture_admission(const fs::path& base) {
         seed(home, "AAA-Q", outgoing, "unacked");
         Station s(home, base);
         bound(s);
-        s.core->set_emcon(true);
+        s.core->emcon_on();
         const auto ack = frame("AAA-F", "", true);
         const std::string cp = "ack|OUTID\n";
         const auto rec = frame("FARSTN-REC", receipt);
@@ -820,7 +821,7 @@ static void capture_admission(const fs::path& base) {
         seed(home, "AAA-T", chat ? "chat|OUTID|HELLO" : outgoing, "unacked");
         Station s(home, base);
         bound(s);
-        s.core->set_emcon(true);
+        s.core->emcon_on();
         const auto msg = tail.rfind("text-", 0) == 0 ? "AAA DE FARSTN // FIRST // 1737Z K\n" : frame("FIRST", "MSG");
         const auto text = chat ? "ack|OUTID" : receipt;
         live(f, s, tail == "qsl-first" ? text + msg : msg + text);
@@ -841,7 +842,7 @@ static void capture_admission(const fs::path& base) {
         }
         Station s(home, base);
         bound(s);
-        s.core->set_emcon(true);
+        s.core->emcon_on();
         capture(s, "negative", "nack|OUTID\n");
         CHECK(s.state("AAA-N") == "sent");
         for (int i = 0; i < 2; ++i) {
@@ -858,7 +859,7 @@ static void capture_admission(const fs::path& base) {
         seed(home, "AAA-R", "RETRY", "unacked");
         Station s(home, base);
         bound(s);
-        s.core->set_emcon(true);
+        s.core->emcon_on();
         capture(s, "traffic", plain);
         CHECK(s.state("AAA-R") == "unacked");
         live(f, s, plain);
@@ -881,7 +882,7 @@ static void capture_admission(const fs::path& base) {
         live(f, s, "AAA-CM DE FARSTN // QRU U,A // 1737Z K\n");
         b.pump();
         CHECK(wait_for([&] { return f.count_reqs() == 1; }, 3000));
-        s.core->set_emcon(true);
+        s.core->emcon_on();
         const std::string qsl = "AAA-CM DE FARSTN // QSL 1 // 1738Z K\n";
         capture(s, "qsl", qsl);
         b.pump();
@@ -2061,7 +2062,7 @@ int main() {
         f.start({"mars", "amateur"});
         const auto home = base / "RX-BOTH";
         auto s = std::make_unique<Station>(home, base);
-        s->core->set_emcon(true);
+        s->core->emcon_on();
         CHECK(wait_for([&] { return s->link->bound("mars", false); }, 5000));
         auto frame = [](std::string id) {
             Frame x;
@@ -2132,7 +2133,7 @@ int main() {
         CHECK(s->core->status().acks_waiting == 4);
         CHECK(f.count_reqs() == 0);
         s.reset();
-        s = std::make_unique<Station>(home, base);
+        s = std::make_unique<Station>(home, base, std::function<void(SisLinkConfig&)>{}, 600, false);
         CHECK(s->core->emcon());
         capture("after-restart", frame("LIVE-FIRST"));
         rows("LIVE-FIRST");

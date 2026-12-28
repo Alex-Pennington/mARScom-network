@@ -228,9 +228,9 @@ int main() {
     CHECK(ka->load(&e) && kb->load(&e));
     a.set_keyring(ka);
     b.set_keyring(kb);
-    a.start();
-    b.start();
-    c.start();
+    start_released(a);
+    start_released(b);
+    start_released(c);
     CHECK(ok(call(a, {{"cmd", "key_import"}, {"text", keys::format_tape(tape)}})));
     CHECK(ok(call(b, {{"cmd", "key_import"}, {"text", keys::format_tape(tape)}})));
     CHECK(c.set_link_format("AAM499", "plain", &e));  // C is an MSC station: bare ACP 127
@@ -401,7 +401,7 @@ int main() {
     CHECK(nth(a, "AAR9AA", -1).find("UNKNOWN COMMAND DIR") != std::string::npos);
 
     // ---- principle 5: EMCON and usage ----
-    a.set_emcon(true);
+    a.emcon_on();
     r = call(a, {{"cmd", "bbs_get"}});
     CHECK(!flag(r, "auto_send") && str(r, "auto_send_why_not") == "EMCON is on");
     CHECK(!b.submit("AAM499", 'R', chat("AAM499-CM", "AAR9AA", "VER"), &e, SendOpts::in("mars")).empty());
@@ -413,7 +413,7 @@ int main() {
     }));
     settle();
     CHECK(a_answers() == n0 + 2);  // not queued, not answered later either
-    a.set_emcon(false);
+    release_emcon(a);
     settle();
     CHECK(a_answers() == n0 + 2);
     int used = static_cast<int>(num(call(a, {{"cmd", "bbs_get"}}), "auto_sent_last_hour"));
@@ -530,13 +530,13 @@ int main() {
     bbs_a.set_clock([] { return static_cast<int64_t>(std::time(nullptr)); });
 
     // EMCON holds routed traffic back until it is off.
-    a.set_emcon(true);
+    a.emcon_on();
     CHECK(ok(call(a, {{"cmd", "route_set"}, {"service", "mars"}, {"id", std::to_string(east)}, {"sched", ""}})));
     CHECK(!c.submit("AAM499", 'R', traffic("UHECCC", "AAR7ZZ", 16, "EAST UNDER EMCON"), &e, SendOpts::in("mars")).empty());
     CHECK(wait_for([&] { return got(a, "AAR7ZZ").size() == 6; }));
     settle();
     CHECK(out_to(a, "EAB").size() == 2);
-    a.set_emcon(false);
+    release_emcon(a);
     CHECK(pump_until([&] { return out_to(a, "EAB").size() == 3; }));
 
     // Removing a rule closes the gap.

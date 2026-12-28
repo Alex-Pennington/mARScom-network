@@ -46,6 +46,7 @@ src/store.h
 src/tuner.cpp
 src/tuner.h
 tests/check.h
+tests/emcon_release.h
 tests/check_service_tables.cmake
 tests/radio_calls_fixture.h
 tests/services_fixture.h
