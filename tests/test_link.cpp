@@ -184,8 +184,8 @@ int main() {
         a.set_link_monitor(mon);
         Core b(on_mars_link(CoreConfig{"B", (dir / "b.db").string(), 3, 1, true}), std::move(mb));
         b.set_services(test_services());
-        a.start();
-        b.start();
+        start_released(a);
+        start_released(b);
 
         std::string err;
         std::string id = a.submit("B", 'R', "HELD UNTIL LINKED", &err, SendOpts::in("mars"));
@@ -253,8 +253,8 @@ int main() {
         a.set_link_monitor(mon);
         Core b(on_mars_link(CoreConfig{"B", (dir / "b2.db").string(), 3, 1, true}), std::move(mb));
         b.set_services(test_services());
-        a.start();
-        b.start();
+        start_released(a);
+        start_released(b);
         std::string err;
         std::string id = a.submit("B", 'R', "NOT GATED", &err, SendOpts::in("mars"));
         CHECK(wait_for([&] { return a.get(id) && a.get(id)->state == "acked"; }));

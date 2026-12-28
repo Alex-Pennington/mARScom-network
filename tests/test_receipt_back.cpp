@@ -156,7 +156,7 @@ static void early_ack(const fs::path& dir, bool instant, bool receipt_first) {
     cfg.own_address_files["amateur"] = own.string();
     Core a(cfg, std::move(modem));
     a.set_services(test_services_with_amateur_key_policy());
-    a.start();
+    start_released(a);
     std::string error;
     auto hear = [&](FrameType type, const std::string& id, const std::string& body) {
         Frame f;
@@ -187,7 +187,7 @@ static void early_ack(const fs::path& dir, bool instant, bool receipt_first) {
     CHECK(a.get(sent) && a.get(sent)->state == "acked" && a.get(sent)->sends == 1);
     CHECK(receipt_id_of(msg(a, sent)) == "EARLY-QSL");
 
-    a.set_emcon(true);
+    a.emcon_on();
     const auto unsent = submit("0062");
     CHECK(!unsent.empty());
     hear(FrameType::Ack, unsent, "");
@@ -221,8 +221,8 @@ static void repeated_copies(const fs::path& dir, const std::string& service) {
     Core b(receive_config, std::move(mb));
     a.set_services(test_services_with_amateur_key_policy());
     b.set_services(test_services_with_amateur_key_policy());
-    a.start();
-    b.start();
+    start_released(a);
+    start_released(b);
     std::string error;
     CHECK(a.set_link_format("TEST-RXB", "plain", &error));
 
@@ -242,7 +242,8 @@ static void repeated_copies(const fs::path& dir, const std::string& service) {
         const auto original_bytes = wire->last_send();
         CHECK(original_bytes == body);
         CHECK(has(original_bytes, "DE TEST-RXA #" + serial + " 3331200\r\n"));
-        a.set_emcon(!later_sent);
+        if (later_sent) release_emcon(a);
+        else a.emcon_on();
         std::string second;
         if (collision) {
             const auto other = acp127_fixture("TEST-RXB", "TEST-RXA", serial, "INDEPENDENT MESSAGE");
@@ -276,7 +277,7 @@ static void repeated_copies(const fs::path& dir, const std::string& service) {
         }
         CHECK(logged(a, receipt, "fault: ambiguous receipt") == collision);
         CHECK(a.status().counts.receipted == (serial == "0041" ? 1 : 2));
-        a.set_emcon(false);
+        release_emcon(a);
     }
     if (a.services()->find(service)->allows("machine")) {
         // Hold the air so the receipt and machine ACK are both ready at arbitration.
@@ -329,8 +330,8 @@ static void service_mismatch(const fs::path& dir) {
     Core b(config("TEST-RXB", "mars"), std::move(mb));
     a.set_services(test_services_with_amateur_key_policy());
     b.set_services(test_services_with_amateur_key_policy());
-    a.start();
-    b.start();
+    start_released(a);
+    start_released(b);
     std::string error;
     CHECK(a.set_link_format("TEST-RXB", "plain", &error) && b.set_link_format("TEST-RXA", "plain", &error));
     const auto sent = a.submit("TEST-RXB", 'R', acp127_fixture("TEST-RXB", "TEST-RXA", "0051", "SERVICE MISMATCH"), &error,
@@ -393,9 +394,9 @@ int main() {
     other.ale = c.station().substr(1).erase(3, 1);
     CHECK(book->book_put(other, &e));
     a->set_ops(book);
-    a->start();
-    b.start();
-    c.start();
+    start_released(*a);
+    start_released(b);
+    start_released(c);
 
     // B's operator presses K on a message from A, once it is in.
     auto k_at_b = [&](const std::string& id) {
@@ -467,14 +468,14 @@ int main() {
         CHECK(matches == 1);
     }
     // Queue view carries the same fields.
-    a->set_emcon(true);
+    a->emcon_on();
     const std::string waiting = a->submit("TEST-RXB", 'R', "WAITS IN THE QUEUE", &e, SendOpts::in("amateur"));
     {
         const std::string q = ApiServer::handle(*a, "{\"cmd\":\"queue\"}");
         CHECK(has(q, waiting) && has(q, "\"receipted\":false") && has(q, "\"receipt\":null"));
     }
     CHECK(a->cancel(waiting, &e));
-    a->set_emcon(false);
+    release_emcon(*a);
 
     // Heard: an unacked message is not sent again once receipted.
     sql(adb, "UPDATE messages SET state = 'unacked', next_try_at = 0 WHERE id = '" + f1 + "'");
@@ -553,12 +554,12 @@ int main() {
     // so A's cutter doesn't run them into one (they once came as one CHAT row,
     // and the second receipt in it was never read).
     {
-        b.set_emcon(true);
+        b.emcon_on();
         const std::string l1 = "TEST-RXA-CM DE TEST-RXB-CM // BACK TO BACK ONE // 1200Z K";
         const std::string l2 = "TEST-RXA-CM DE TEST-RXB-CM // BACK TO BACK TWO // 1200Z K";
         CHECK(!b.submit("TEST-RXA", 'R', l1, &e, SendOpts::in("amateur", "", "ACP201_CHAT")).empty());
         CHECK(!b.submit("TEST-RXA", 'R', l2, &e, SendOpts::in("amateur", "", "ACP201_CHAT")).empty());
-        b.set_emcon(false);
+        release_emcon(b);
         auto rows = [&](const std::string& t) {
             int n = 0, both = 0;
             for (auto& m : a->list(1000))
@@ -614,14 +615,14 @@ int main() {
                                      SendOpts::in("amateur"));
     CHECK(wait_for([&] { auto m = b.get(f4); return m && m->state == "received"; }));
     CHECK(wait_for([&] { auto m = a->get(f4); return m && m->state == "sent" && m->sends >= 1; }));
-    a->set_emcon(true);  // A holds its queue; it still hears
+    a->emcon_on();  // A holds its queue; it still hears
     sql(adb, "UPDATE messages SET state = 'queued', next_try_at = 0 WHERE id = '" + f4 + "'");
     const int f4_sends = sends_of(f4);
     k_at_b(f4);
     CHECK(wait_for([&] { return flag(msg(*a, f4), "receipted"); }));
     CHECK(a->get(f4) && a->get(f4)->state == "sent");
     CHECK(logged(*a, f4, "the resend the ack timer queued is dropped"));
-    a->set_emcon(false);
+    release_emcon(*a);
     std::this_thread::sleep_for(std::chrono::milliseconds(2500));
     CHECK(sends_of(f4) == f4_sends && a->get(f4)->state == "sent");
 
@@ -634,7 +635,7 @@ int main() {
     a.reset();
     a = std::make_unique<Core>(ca, std::make_unique<LoopbackModem>(0));  // on no channel: nothing goes out
     a->set_services(test_services_with_amateur_key_policy());
-    a->start();
+    start_released(*a);
     CHECK(flag(msg(*a, f1), "receipted") && receipt_id_of(msg(*a, f1)) == rf1);
     CHECK(flag(msg(*a, p1), "receipted") && str(msg(*a, rf1), "receipt_for") == f1);
     CHECK(!flag(msg(*a, f3), "receipted"));

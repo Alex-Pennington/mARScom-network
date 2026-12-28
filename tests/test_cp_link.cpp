@@ -176,7 +176,7 @@ static void parser_keeps_more() {
 }
 
 static std::unique_ptr<Core> make_core(const fs::path& dir, const std::string& call, ScriptModem*& modem,
-                                       std::function<void(CoreConfig&)> tune = nullptr) {
+                                       std::function<void(CoreConfig&)> tune = nullptr, bool released = true) {
     fs::create_directories(dir);
     auto m = std::make_unique<ScriptModem>();
     modem = m.get();
@@ -189,6 +189,7 @@ static std::unique_ptr<Core> make_core(const fs::path& dir, const std::string& c
     auto c = std::make_unique<Core>(cfg, std::move(m));
     c->set_services(test_services());
     c->start();
+    if (released) release_emcon(*c);
     return c;
 }
 
@@ -245,10 +246,10 @@ static void operator_hand(const fs::path& dir) {
     m->rx(encode(msg_frame("STA-B-9", "STA-B", "NCS-A", "CHECK")));
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
     CHECK(m->count() == 0 && state_of(*c, id) == "queued");
-    // EMCON holds across a restart.
+    // A restart is in EMCON, and what waited still waits.
     c->stop();
     c.reset();
-    c = make_core(dir, "NCS-A", m, [](CoreConfig& cfg) { cfg.ack_timeout_s = 0; });
+    c = make_core(dir, "NCS-A", m, [](CoreConfig& cfg) { cfg.ack_timeout_s = 0; }, false);
     CHECK(c->emcon());
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     CHECK(m->count() == 0);
@@ -256,7 +257,8 @@ static void operator_hand(const fs::path& dir) {
     JsonValue r = api(*c, "{\"cmd\":\"hold\",\"id\":\"" + id + "\"}");
     CHECK(ok(r) && str(r, "state") == "held");
     CHECK(!ok(api(*c, "{\"cmd\":\"hold\",\"id\":\"" + id + "\"}")));
-    CHECK(ok(api(*c, R"({"cmd":"emcon","on":"N"})")) && !c->emcon());
+    release_emcon(*c);
+    CHECK(!c->emcon());
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     CHECK(m->count() == 0 && state_of(*c, id) == "held");
     // Release: it goes.
@@ -271,7 +273,8 @@ static void operator_hand(const fs::path& dir) {
     m->finish(false);
     CHECK(wait_for([&] { return state_of(*c, id) == "queued"; }));
     CHECK(ok(api(*c, "{\"cmd\":\"cancel\",\"id\":\"" + id + "\"}")) && state_of(*c, id) == "cancelled");
-    CHECK(ok(api(*c, R"({"cmd":"emcon","on":"N"})")) && !c->emcon());
+    release_emcon(*c);
+    CHECK(!c->emcon());
     // Past the retry time: a cancelled message does not go.
     std::this_thread::sleep_for(std::chrono::milliseconds(1300));
     CHECK(m->count() == 1);
@@ -282,7 +285,8 @@ static void operator_hand(const fs::path& dir) {
     r = api(*c, "{\"cmd\":\"requeue\",\"id\":\"" + id + "\"}");
     CHECK(ok(r) && str(r, "state") == "queued" && c->get(id)->attempts == 0);
     CHECK(m->count() == 1);
-    CHECK(ok(api(*c, R"({"cmd":"emcon","on":"N"})")) && !c->emcon());
+    release_emcon(*c);
+    CHECK(!c->emcon());
     CHECK(wait_for([&] { return m->count() == 2; }));
     m->finish();
     CHECK(!ok(api(*c, R"({"cmd":"cancel","id":"NOPE-1"})")) && !ok(api(*c, R"({"cmd":"requeue"})")));
@@ -456,7 +460,7 @@ static void station_formats(const fs::path& dir) {
     CHECK(c.link_format(other.call) == "pna1");
 
     CHECK(c.set_link_format(peer.ale, "plain", &err));
-    c.start();
+    start_released(c);
     const std::string body = "PLAIN TEST";
     CHECK(!c.submit(peer.call, 'R', body, &err, SendOpts::in("mars")).empty());
     CHECK(wait_for([&] { return m->count() == 1; }));

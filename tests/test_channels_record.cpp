@@ -8,6 +8,7 @@
 #include "../src/gale_key.h"
 #include "../src/ops.h"
 #include "radio_calls_fixture.h"
+#include "emcon_release.h"
 
 using namespace rc;
 
@@ -120,7 +121,7 @@ std::string form_port(pna::Core& c, const std::string& name, const std::string& 
 std::unique_ptr<pna::Core> booked(const fs::path& dir, const std::string& call) {
     auto core = make_core(dir, call);
     core->set_ops(std::make_shared<pna::Ops>(call, (dir / (call + ".db")).string()));
-    core->start();
+    start_released(*core);
     return core;
 }
 

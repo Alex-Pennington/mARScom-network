@@ -381,8 +381,8 @@ int main() {
         a.set_services(test_services());
         Core b(on_mars_link(CoreConfig{"STA-B", (dir / "b.db").string(), 3, 1, true}), std::move(cb));
         b.set_services(test_services());
-        a.start();
-        b.start();
+        start_released(a);
+        start_released(b);
 
         CHECK(wait_for([&] { return pa->ready() && na.bound_on(3) && nb.bound_on(3); }));
         CHECK(pa->mtu() == 2048 && pa->peers() == 2);

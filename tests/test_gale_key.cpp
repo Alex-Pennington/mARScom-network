@@ -347,7 +347,7 @@ struct Station {
         gk = std::make_shared<GaleKey>(std::make_shared<GaleKeySocket>(sock.string(), timeout_ms), gc.outbox_dir);
         gk->set_clock([this] { return now.load(); });
         core->set_gale_key(gk);
-        core->start();
+        start_released(*core);
     }
     ~Station() {
         bbs::stop(*core);
@@ -396,6 +396,36 @@ int main() {
     fs::remove_all(base);
     fs::create_directories(base);
     const fs::path sock = base / "control.sock";
+
+    // ---- a core that starts again while its controller kept running ----
+    {
+        FakeController f;
+        f.sock = sock;
+        f.outbox = base / "again" / "outbox";
+        f.start();
+        {
+            std::lock_guard<std::mutex> g(f.mu);
+            f.grants = {"machine", "ale"};
+        }
+        Station s(base / "again", "NCS-A", sock);
+        // The grants of the core before are revoked at the start.
+        CHECK(f.last("revoke") && str(*f.last("revoke"), "mode") == "all");
+        s.core->emcon_on();
+        CHECK(s.core->emcon_ask().automatic.empty());
+        // A grant the controller still reports is named in the question, and
+        // the y to the question before it does not release.
+        const std::string before = s.core->emcon_ask().prepare_id;
+        {
+            std::lock_guard<std::mutex> g(f.mu);
+            f.reported_grants = R"([{"service":"mars","mode":"ale"}])";
+        }
+        s.gk->refresh_radio();
+        EmconAsk now;
+        CHECK(!s.core->release_emcon(before, &now) && s.core->emcon());
+        CHECK(now.automatic.size() == 1 && now.automatic[0].mode == "ale" && now.automatic[0].source == "grant" &&
+              now.automatic[0].service == "mars");
+        f.stop();
+    }
 
     // Reply size is the JSON bytes before the line terminator.
     {
@@ -908,11 +938,11 @@ int main() {
 
         // EMCON on: every mode off in the core, and the controller told to revoke all.
         CHECK(grant("machine") && s.gk->standing_on("machine"));
-        s.core->set_emcon(true);
+        s.core->emcon_on();
         CHECK(s.gk->standing().empty());
         CHECK(f.last("revoke") && str(*f.last("revoke"), "mode") == "all");
         CHECK(!ok(call(*s.core, {{"cmd", "standing_prepare"}, {"mode", "machine"}, {"service", "mars"}})));  // not under EMCON
-        s.core->set_emcon(false);
+        release_emcon(*s.core);
 
         // gale-key drops a grant by itself: the controller accepts
         // the next automatic burst, its result file comes back refused with
@@ -1443,7 +1473,7 @@ int main() {
         // those still to be written, with its state; get gives the same state.
         {
             const std::string q1 = s.core->submit("FARSTN", 'R', "STILL QUEUED", &err, hold);
-            s.core->set_emcon(true);
+            s.core->emcon_on();
             CHECK(s.core->release(q1, &err));
             JsonValue q = parsed(call(*s.core, {{"cmd", "queue"}}));
             const JsonValue* ms = q.get("messages");
@@ -1459,7 +1489,7 @@ int main() {
             CHECK(gm && gm->type == JsonValue::Type::Array && gm->arr.size() == 1 &&
                   str(gm->arr[0], "state") == "written");
             CHECK(s.core->cancel(q1, &err));
-            s.core->set_emcon(false);
+            release_emcon(*s.core);
         }
 
         std::string pr = call(*s.core, {{"cmd", "standing_prepare"}, {"mode", "routing"}, {"service", "mars"}});
@@ -1840,7 +1870,7 @@ int main() {
         CoreConfig cc{"DDD", (d / "DDD.db").string(), 3, 1, true};
         Core c(cc, std::make_unique<GreybeardModem>(gc));
         c.set_services(test_services());
-        c.start();
+        start_released(c);
         CHECK(!ok(call(c, {{"cmd", "key_status"}})));
         JsonValue v = parsed(call(c, {{"cmd", "status"}}));
         CHECK(str(sub(v, "keying"), "controller") == "none" && str(sub(v, "keying"), "gale_key") == "none");

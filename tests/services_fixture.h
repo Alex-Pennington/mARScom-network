@@ -6,6 +6,7 @@
 
 #include "../src/core.h"
 #include "../src/services.h"
+#include "emcon_release.h"
 
 #include <unistd.h>
 

@@ -1085,6 +1085,10 @@ void GaleKey::granted(const Held& h, const GaleKeyReply& r, int busy) {
 }
 
 void GaleKey::revoked(const std::string& mode, const std::string& why, const GaleKeyReply& r, int busy) {
+    if (mode == "all" && r.answered && r.ok) {
+        std::lock_guard<std::mutex> g(mu_);
+        ctl_.grants.clear();  // until its next report
+    }
     note("", "standing " + mode + " OFF (" + why + "); the controller " +
                  (r.answered ? (r.ok ? std::string("revoked it") : "answered " + no_frequency(r.reason))
                              : no_frequency(r.reason)) +
@@ -1379,6 +1383,16 @@ std::vector<std::string> GaleKey::standing() {
     for (auto& m : core_standing_modes())
         if (standing_.count(m) && standing_[m]) out.push_back(m);
     return out;
+}
+
+std::vector<std::pair<std::string, std::string>> GaleKey::standing_services() {
+    std::lock_guard<std::mutex> g(mu_);
+    std::set<std::pair<std::string, std::string>> out;
+    for (auto& [mode, on] : standing_)
+        if (on) out.emplace(mode, standing_service_.count(mode) ? standing_service_[mode] : std::string());
+    if (ctl_.grants_known)
+        for (auto& [service, mode] : ctl_.grants) out.emplace(mode, service);
+    return {out.begin(), out.end()};
 }
 
 GaleKeyReply GaleKey::key_standing_now(const KeyItem& it, const std::string& mode) {

@@ -357,8 +357,8 @@ int main() {
             std::string e;
             CHECK(x->ops()->channels().put(ch, &e));
         }
-        a.start();
-        b.start();
+        start_released(a);
+        start_released(b);
         std::atomic<bool> run{true};
         std::thread channel([&] {
             while (run) {
@@ -407,7 +407,7 @@ int main() {
         cc.ack_timeout_s = 600;
         Core k(cc, std::make_unique<GreybeardModem>(c));
         k.set_services(test_services());
-        k.start();
+        start_released(k);
         auto burst_of = [&](const std::string& id) {
             for (auto& e : k.events(0, 500))
                 if (e.msg_id == id && e.text.rfind("written to the outbox as ", 0) == 0) {
@@ -466,7 +466,7 @@ int main() {
         c.poll_ms = 50;
         Core u(CoreConfig{"U", (dir / "U.db").string(), 3, 1, true}, std::make_unique<GreybeardModem>(c));
         u.set_services(test_services());
-        u.start();
+        start_released(u);
         const std::string raw = std::string("NOISE A\\B\x00\x7f\xff\tT\rR\nLINE 2", 23);
         write(fs::path(cap) / "u.m110a.0.bin", raw);
         write(fs::path(cap) / "u.modems.json", listing("u.m110a.0.bin", raw));
@@ -516,7 +516,7 @@ int main() {
             std::lock_guard<std::mutex> g(lm);
             lines += t + "\n";
         });
-        k.start();
+        start_released(k);
         const fs::path cp(cap);
         const std::string raw = "SOME DECODED BYTES";
         // A decode, then the same bytes from another capture.

@@ -5,7 +5,7 @@ bool Core::waits_for_link(const std::string& station) const {
 
 int Core::tx_gap_left_s() {
     std::lock_guard<std::mutex> g(mu_);
-    if (cfg_.tx_gap_s <= 0 || emcon_) return 0;
+    if (cfg_.tx_gap_s <= 0 || emcon_.on()) return 0;
     const auto left = std::chrono::seconds(cfg_.tx_gap_s) - (std::chrono::steady_clock::now() - last_air_);
     if (left <= std::chrono::steady_clock::duration::zero()) return 0;
     return static_cast<int>(std::chrono::ceil<std::chrono::seconds>(left).count());
@@ -121,7 +121,7 @@ void Core::tick() {
         flush_loose();
     }
 
-    if (emcon_) return;
+    if (emcon_.on()) return;
     if (on_air_ || !modem_->ready() || modem_->busy()) return;
     if (cfg_.tx_gap_s > 0 && std::chrono::steady_clock::now() - last_air_ < std::chrono::seconds(cfg_.tx_gap_s))
         return;

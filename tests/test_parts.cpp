@@ -226,7 +226,7 @@ static Box out_of_can(const fs::path& dir, const std::string& typed, std::unique
     bool exists = false;
     CHECK(station::load_identity(base + ".id", *id, &exists, &err) && exists);
     b.core->set_identity(id, base + ".id");
-    b.core->start();
+    start_released(*b.core);
     // SETUP is done: it isn't offered again.
     r = call(*b.core, {{"cmd", "form_list"}, {"level", "zero"}});
     bool setup_listed = false;
@@ -659,7 +659,7 @@ static void rally(const fs::path& dir) {
     CHECK(ok(call(*A.core, {{"cmd", "emcon"}, {"on", "Y"}})));
     r = form(*A.core, "PARTS_QUEUE", {{"queue", "ALL"}});
     CHECK(!ok(r) && A.core->queue(10).empty());
-    CHECK(ok(call(*A.core, {{"cmd", "emcon"}, {"on", "N"}})));
+    release_emcon(*A.core);
 
     // One press.
     r = show(*A.core, "PARTS_QUEUE");
@@ -804,7 +804,7 @@ static void pacing(const fs::path& dir) {
     CHECK(ok(call(*C.core, {{"cmd", "emcon"}, {"on", "Y"}})));
     CHECK(str(first(arr(call(*C.core, {{"cmd", "parts_queue"}}), "rows")), "state") == "HELD-EMCON");
     CHECK(!ok(call(*C.core, {{"cmd", "parts_queue_send"}, {"service", "mars"}, {"request", rq}})));
-    CHECK(ok(call(*C.core, {{"cmd", "emcon"}, {"on", "N"}})));
+    release_emcon(*C.core);
     // Machine mode makes both sources active; neither carries a limit.
     CHECK(ok(call(*C.core, {{"cmd", "bbs_set"}, {"machine_mode", "true"}})));
     JsonValue st = call(*C.core, {{"cmd", "status"}});

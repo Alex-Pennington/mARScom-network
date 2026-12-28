@@ -4,7 +4,10 @@ void Core::start() {
         int n = store_.requeue_interrupted();
         if (n) log("", std::to_string(n) + " interrupted message(s) put back in the queue");
         log("", "station " + cfg_.station + " starting on " + modem_->describe());
-        if (emcon_) log("", "EMCON is on: nothing will be sent until it is turned off");
+        // Each start of the program is in EMCON, before any thread can send.
+        emcon_.by_start();
+        store_.set_flag("emcon", true);
+        log("", "EMCON is on because the station started again: nothing is sent until the operator releases it");
         // link = controller: a row written and asked was handed down by a core
         // that stopped before its SIS answer. Nobody waits for that answer now,
         // so each is settled from the controller's status.last (gale_key.h).
@@ -17,6 +20,9 @@ void Core::start() {
             gk_->settle(asked, "the core restarted before its answer");
         }
     }
+    // A controller that kept running holds the grants of the core before this
+    // one: they go off with the start's EMCON, before any thread can send.
+    if (gk_) guarded("revoke at the start", [this] { gk_->revoke("all", "the station started again"); });
     ModemDriver::Callbacks cb;
     cb.on_rx = [this](const std::string& b) { guarded("receive", [&] { handle_rx(b); }); };
     cb.on_decode = [this](const ModemDecode& d) { guarded("decode", [&] { decode_in(d); }); };

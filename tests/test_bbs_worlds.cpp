@@ -158,10 +158,10 @@ int main() {
     d.set_services(test_services());
     auto ops = std::make_shared<Ops>("AAM499", (dir / "a-ops.db").string());
     a.set_ops(ops);
-    a.start();
-    b.start();
-    c.start();
-    k.start();
+    start_released(a);
+    start_released(b);
+    start_released(c);
+    start_released(k);
     std::string e;
     CHECK(c.set_link_format("AAM499", "plain", &e));
     CHECK(k.set_link_format("AAM499", "plain", &e));
@@ -249,7 +249,7 @@ int main() {
         return m && m->state == "unacked";
     }));
     CHECK(ok(call(a, {{"cmd", "book_put"}, {"name", "THREE HM"}, {"call", "AAR3HM"}, {"world", "amateur"}})));
-    d.start();
+    start_released(d);
     CHECK(!d.submit("AAM499", 'R', "HEARD NOW", &e, SendOpts::in("mars")).empty());
     CHECK(wait_for([&] {
         auto m = a.get(un);

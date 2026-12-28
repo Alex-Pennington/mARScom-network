@@ -119,7 +119,7 @@ int main() {
         Core sender(cfg, std::move(modem));
         sender.set_services(test_services());
         CHECK(sqlite3_open_v2(path.c_str(), &gate->reader, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
-        sender.start();
+        start_released(sender);
         std::string error;
         auto id = sender.submit("B", 'R', "REFUSAL", &error, SendOpts::in("mars"));
         CHECK(!id.empty());
@@ -153,8 +153,8 @@ int main() {
         Core a(ca, std::move(ma)), b(cb, std::move(mb));
         a.set_services(test_services());
         b.set_services(test_services());
-        a.start();
-        b.start();
+        start_released(a);
+        start_released(b);
         std::string error;
         // Partial frames stay private until complete. A bad header still
         // increments the published counter and the next valid frame recovers.
@@ -225,8 +225,8 @@ int main() {
         a.set_services(test_services());
         Core b(on_mars_link(CoreConfig{"B", (dir / "b.db").string(), 3, 1, true}), std::move(mb));
         b.set_services(test_services());
-        a.start();
-        b.start();
+        start_released(a);
+        start_released(b);
 
         std::string err;
         CHECK(a.submit("A", 'R', "to self", &err, SendOpts::in("mars")).empty());
@@ -309,8 +309,8 @@ int main() {
         dc.ack_timeout_s = 2;  // goes again once C's store is free
         Core d(dc, std::move(md));
         d.set_services(test_services());
-        c.start();
-        d.start();
+        start_released(c);
+        start_released(d);
         sqlite3* other = nullptr;
         CHECK(sqlite3_open(cdb.c_str(), &other) == SQLITE_OK);
         CHECK(sqlite3_exec(other, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
