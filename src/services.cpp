@@ -29,8 +29,8 @@ std::map<std::string, std::string> names;
 // There is no sideband column: all digital traffic is USB, and a table that
 // still carries radio.default_sideband is refused as an unknown key.
 // OptStr: an optional column. A table may leave it out (read as ""); when it is
-// there, it is a string.
-enum class K { Bool, OptBool, Num, PosInt, Str, StrOrNull, StrList, Ranges, RangesOrNull, StationId, Formats, OptStr, PayloadModes, VoiceModes };
+// there, it is a string. OptStrOrNull: the same, and it may be null.
+enum class K { Bool, OptBool, Num, PosInt, Str, StrOrNull, StrList, Ranges, RangesOrNull, StationId, Formats, OptStr, OptStrOrNull, PayloadModes, VoiceModes };
 
 struct Col {
     const char* key;
@@ -71,7 +71,10 @@ const std::vector<std::pair<const char*, std::vector<Col>>>& groups() {
           // channel_designator: the three letters after VZCZC (ACP 127(G) para
           // 112.a, "Station and Channel Designator"; para 202.c.(1), the TI).
           {"originator_prefix", K::OptStr},
-          {"channel_designator", K::OptStr}}},
+          {"channel_designator", K::OptStr},
+          // The service's rules module (Apps, msg_form.h). Optional. null: ACP
+          // as written. No column: the program's rules from before the column.
+          {"module", K::OptStrOrNull}}},
         {"receive",
          {{"scan_plan", K::StrOrNull},
           {"schedule_source", K::StrOrNull},
@@ -128,6 +131,7 @@ bool check_one(const JsonValue& v, K kind, const std::string& name, std::string*
     case K::Num: ok = v.type == JsonValue::Type::Number; break;
     case K::PosInt: ok = v.type == JsonValue::Type::Number && v.n == std::floor(v.n) && v.n > 0; break;
     case K::Str: ok = v.type == JsonValue::Type::String; break;
+    case K::OptStrOrNull:
     case K::StrOrNull: ok = v.type == JsonValue::Type::String || v.type == JsonValue::Type::Null; break;
     case K::OptStr: ok = v.type == JsonValue::Type::String; break;
     case K::StrList: ok = is_str_list(v); break;
@@ -178,7 +182,7 @@ bool check_cols(const JsonValue& obj, const std::vector<Col>& cols, const std::s
         known.insert(c.key);
         const JsonValue* v = obj.get(c.key);
         const std::string name = where + "." + c.key;
-        if (!v && (c.kind == K::Formats || c.kind == K::OptStr || c.kind == K::OptBool || c.kind == K::PayloadModes || c.kind == K::VoiceModes)) continue;
+        if (!v && (c.kind == K::Formats || c.kind == K::OptStr || c.kind == K::OptStrOrNull || c.kind == K::OptBool || c.kind == K::PayloadModes || c.kind == K::VoiceModes)) continue;
         if (!v) {
             if (why) *why = "missing column " + name;
             return false;
@@ -291,6 +295,12 @@ bool parse_service_table(const std::string& stem, const std::string& text, Servi
     s.acks = msgs.get("acks")->s;
     s.reference_old_s = static_cast<long long>(msgs.get("reference_old_s")->n);
     s.names_private = msgs.get("names_private")->b;
+    if (const auto* module = msgs.get("module")) {
+        static const std::regex name("^[a-z0-9-]{1,32}$");
+        if (module->type != JsonValue::Type::Null && !std::regex_match(module->s, name))
+            return fail("messages.module is not null and not 1 to 32 of a-z, 0-9 and -");
+        s.module = str_or_empty(module);
+    }
     s.originator_prefix = str_or_empty(msgs.get("originator_prefix"));
     s.channel_designator = str_or_empty(msgs.get("channel_designator"));
     {
