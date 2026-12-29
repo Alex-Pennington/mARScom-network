@@ -141,6 +141,7 @@ struct FakeController {
         std::string carrier = "2099-01-01T00:00:01.250Z", last_data = "2099-01-01T00:00:03.500Z",
                     no_carrier = "2099-01-01T00:00:03.750Z";
         long long delivered = 1;
+        std::string check;  // JSON text of the entry's content check; "" for none (an older gale-rx)
     };
     std::vector<Heard> heard;
     bool status_silent = false;  // status gets no answer
@@ -259,6 +260,7 @@ struct FakeController {
             else e.field("channel", h.channel);
             e.field("radio", h.radio).field("waveform", h.waveform).field("mode", h.mode);
             if (h.rate_bps > 0) e.field("rate_bps", h.rate_bps);
+            if (!h.check.empty()) e.raw("check", h.check);
             e.field("interleave", h.interleave).raw("quality_db", h.quality).field("carrier_utc", h.carrier)
                 .field("last_data_utc", h.last_data).field("no_carrier_utc", h.no_carrier).field("time_basis", "rtcp")
                 .field("delivered", h.delivered)
@@ -429,6 +431,12 @@ struct FakeController {
         std::lock_guard<std::mutex> g(mu);
         heard.insert(heard.begin(), h);
         if (heard.size() > 20) heard.pop_back();
+    }
+    // The content check's result, later, on the same entry.
+    void set_check(long long seq, const std::string& check) {
+        std::lock_guard<std::mutex> g(mu);
+        for (auto& h : heard)
+            if (h.seq == seq) h.check = check;
     }
     // And `delivered` set after it.
     void set_delivered(long long seq, const std::string& boot, long long n) {
@@ -2299,6 +2307,140 @@ int main() {
             CHECK(recorded && recorded->receipt_id == rid);
             CHECK(s.state(id) == "delivered" && s.core->get(id)->sends == 1);
         }
+        f.stop();
+    }
+
+    // ---- the content check of a live burst (docs/api.md, In box, "check"): the row is there at
+    //      once, the result arrives later on the heard entry and marks every row made from the bytes.
+    {
+        const fs::path cdir = base / "checks";
+        fs::create_directories(cdir);
+        FakeController f;
+        f.dir = cdir;
+        f.start({"mars", "amateur"});
+        auto st = std::make_unique<Station>(base / "CK", cdir);
+        CHECK(wait_for([&] { return st->link->bound("mars", false); }, 5000));
+        auto ind = [](const std::string& data) {
+            return s5066::unidata_indication(0, 13, s5066::kBroadcastAddress, s5066::kNonArqBroadcast, 0, 0, data);
+        };
+        auto dec_id = [](const std::string& data) { return "DEC-" + sha256_hex(data).substr(0, 12); };
+        auto row = [&](const std::string& id) {
+            JsonValue g = parsed(call(*st->core, {{"cmd", "get"}, {"id", id}}));
+            const JsonValue* x = g.get("inbox");
+            return x && x->type == JsonValue::Type::Array && !x->arr.empty() ? x->arr[0] : JsonValue{};
+        };
+        auto state = [&](const std::string& id) { return str(sub(row(id), "check"), "state"); };
+        auto becomes = [&](const std::string& id, const std::string& want) {
+            return wait_for([&] { return state(id) == want; }, 8000);
+        };
+        auto revision = [&] { return num(parsed(call(*st->core, {{"cmd", "status"}})), "checks"); };
+        auto events = [&](const std::string& id) {
+            std::string all;
+            JsonValue g = parsed(call(*st->core, {{"cmd", "get"}, {"id", id}}));
+            if (const JsonValue* e = g.get("events"); e && e->is_array())
+                for (auto& x : e->arr) all += str(x, "text") + "\n";
+            return all;
+        };
+        long long seq = 0;
+        auto hear = [&](const std::string& data, const std::string& check) {
+            FakeController::Heard h;
+            h.seq = ++seq;
+            h.data = data;
+            h.channel = "P1";
+            h.check = check;
+            f.put_heard(h);
+            CHECK(f.indicate("mars", 13, ind(data)));
+            CHECK(wait_for([&] { return st->core->get(dec_id(data)).has_value(); }, 5000));
+            return seq;
+        };
+        const std::string waiting = R"({"state":"waiting"})";
+        const std::string good = R"({"state":"good","verified":5,"bytes":5,"why":"content check verified every byte"})";
+
+        CHECK(revision() == 0);
+        const std::string a = "VZCZC\r\nRR AAA DE FARSTN #0042 3300101\r\nBT\r\nUNCLAS\r\nCHECK ONE\r\nBT\r\nNNNN\r\n";
+        const auto sa = hear(a, waiting);
+        CHECK(becomes(dec_id(a), "waiting"));
+        std::string pid;
+        for (auto& m : st->core->list(500))
+            if (m.id.rfind("PLAIN-", 0) == 0 && has(m.body, "CHECK ONE")) pid = m.id;
+        CHECK(!pid.empty() && state(pid) == "waiting");
+        const auto before = st->core->get(pid);
+        const double rev = revision();
+        CHECK(rev > 0);
+        // Wrong: both rows are marked, and nothing else about them or what the station sends changes.
+        const size_t reqs = f.count_reqs();
+        f.set_check(sa, R"({"state":"wrong","why":"content check: window check NOT REAL in block 1"})");
+        CHECK(becomes(dec_id(a), "wrong") && becomes(pid, "wrong"));
+        CHECK(revision() > rev);
+        const auto after = st->core->get(pid);
+        CHECK(after && before && after->state == before->state && after->body == before->body);
+        CHECK(f.count_reqs() == reqs);
+        CHECK(has(events(dec_id(a)), "content check: wrong"));
+        CHECK(wait_for([&] { return st->gk->check_waiting() == 0; }, 3000));
+        // The list carries it too.
+        CHECK(has(call(*st->core, {{"cmd", "list"}, {"dir", "in"}}), "\"check\":{\"state\":\"wrong\""));
+
+        // The result is there before the core has made the row: the row gets it.
+        const std::string b = "GOODY";
+        hear(b, good);
+        CHECK(becomes(dec_id(b), "good"));
+        CHECK(num(sub(row(dec_id(b)), "check"), "verified") == 5 && num(sub(row(dec_id(b)), "check"), "bytes") == 5);
+
+        // Each other state, and an older gale-rx whose entry has no check.
+        hear("PARTLY", R"({"state":"part","verified":3,"bytes":6})");
+        CHECK(becomes(dec_id("PARTLY"), "part") && num(sub(row(dec_id("PARTLY")), "check"), "verified") == 3);
+        hear("OTHERS", R"({"state":"other"})");
+        CHECK(becomes(dec_id("OTHERS"), "other"));
+        hear("NOTAPPLICABLE", R"({"state":"none"})");
+        CHECK(becomes(dec_id("NOTAPPLICABLE"), "none"));
+        hear("OLD GALE RX", "");
+        CHECK(becomes(dec_id("OLD GALE RX"), "none"));
+        // A burst status names no entry for (a 5066 node's traffic): no check will come.
+        CHECK(f.indicate("mars", 13, ind("FROM A NODE")));
+        CHECK(becomes(dec_id("FROM A NODE"), "none"));
+
+        // The same bytes heard again never hide a better-known result; wrong replaces good and stays.
+        hear(b, R"({"state":"none"})");
+        std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+        CHECK(state(dec_id(b)) == "good");
+        hear(b, R"({"state":"wrong"})");
+        CHECK(becomes(dec_id(b), "wrong"));
+        CHECK(has(events(dec_id(b)), "It replaces good for the same bytes"));
+        hear(b, good);
+        CHECK(wait_for([&] { return has(events(dec_id(b)), "The mark stays wrong"); }, 6000));
+        CHECK(state(dec_id(b)) == "wrong");
+
+        // No result in time: no row waits for ever. A later result is still taken.
+        const std::string c = "SLOW CHECK";
+        const auto sc = hear(c, waiting);
+        CHECK(becomes(dec_id(c), "waiting"));
+        st->now = st->now.load() + GaleKey::kCheckLimitS - 1;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        CHECK(state(dec_id(c)) == "waiting");
+        st->now = st->now.load() + 2;
+        CHECK(becomes(dec_id(c), "no_result"));
+        f.set_check(sc, good);
+        CHECK(wait_for([&] { return state(dec_id(c)) == "good"; }, 12000));
+
+        // A restart of the core: a row still waiting takes its result, the others keep theirs. A
+        // restart of the controller (its list is gone) changes no row.
+        const std::string d = "ACROSS A RESTART";
+        const auto sd = hear(d, waiting);
+        CHECK(becomes(dec_id(d), "waiting"));
+        const double kept = revision();
+        st.reset();
+        f.set_check(sd, good);
+        st = std::make_unique<Station>(base / "CK", cdir);
+        CHECK(becomes(dec_id(d), "good"));
+        CHECK(state(dec_id(a)) == "wrong" && state(pid) == "wrong" && state(dec_id("PARTLY")) == "part");
+        CHECK(revision() > kept);
+        {
+            std::lock_guard<std::mutex> g(f.mu);
+            f.heard.clear();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        CHECK(state(dec_id(d)) == "good" && state(dec_id(a)) == "wrong");
+        st.reset();
         f.stop();
     }
 
