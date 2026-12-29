@@ -275,6 +275,19 @@ public:
     std::optional<ReceptionRow> reception(const std::string& msg_id);
     std::vector<ReceptionRow> receptions_of(const std::string& sha256);
 
+    // The content check of a live burst (docs/api.md, In box, "check"): one row
+    // per burst sha256, kept with the message rows made from those bytes.
+    // verified and bytes are -1 when not given; at is when the state was set.
+    struct CheckRow {
+        std::string sha256, state, why;
+        long long verified = -1, bytes = -1;
+        int64_t at = 0;
+    };
+    void put_check(const CheckRow& r);  // inserts or replaces; advances check_revision
+    std::optional<CheckRow> check(const std::string& sha256);
+    std::vector<CheckRow> checks_in(const std::string& state);
+    long long check_revision();  // 0 with no row; grows with every put_check
+
 private:
     void requeue_impl(const std::string& id, bool keep_sends, bool automatic);
     void exec(const char* sql);

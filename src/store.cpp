@@ -286,6 +286,10 @@ Store::Store(const std::string& path, bool durable) {
     exec("CREATE TABLE IF NOT EXISTS reception (msg_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL,"
          " report TEXT NOT NULL DEFAULT '', block TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL)");
     exec("CREATE INDEX IF NOT EXISTS reception_sha ON reception(sha256)");
+    exec("CREATE TABLE IF NOT EXISTS burst_check (sha256 TEXT PRIMARY KEY, state TEXT NOT NULL,"
+         " verified INTEGER NOT NULL, bytes INTEGER NOT NULL, why TEXT NOT NULL, at INTEGER NOT NULL,"
+         " rev INTEGER NOT NULL)");
+    exec("CREATE INDEX IF NOT EXISTS burst_check_rev ON burst_check(rev)");
     // Each message of ours a QSL receipt came back for (Transport): one row per
     // message, the received receipt's row id, who sent it and when (docs/api.md,
     // "A receipt back").
@@ -1041,6 +1045,34 @@ std::vector<Store::ReceptionRow> Store::receptions_of(const std::string& sha256)
     std::vector<ReceptionRow> out;
     while (s.step()) out.push_back(ReceptionRow{s.text(0), s.text(1), s.text(2), s.text(3), s.i64(4)});
     return out;
+}
+
+void Store::put_check(const CheckRow& r) {
+    Stmt s(db_, "INSERT OR REPLACE INTO burst_check(sha256, state, verified, bytes, why, at, rev)"
+                " VALUES(?,?,?,?,?,?,(SELECT coalesce(max(rev), 0) + 1 FROM burst_check))");
+    s.bind(1, r.sha256).bind(2, r.state).bind(3, static_cast<int64_t>(r.verified))
+        .bind(4, static_cast<int64_t>(r.bytes)).bind(5, r.why).bind(6, r.at);
+    s.step();
+}
+
+std::optional<Store::CheckRow> Store::check(const std::string& sha256) {
+    Stmt s(db_, "SELECT sha256, state, why, verified, bytes, at FROM burst_check WHERE sha256 = ?");
+    s.bind(1, sha256);
+    if (!s.step()) return std::nullopt;
+    return CheckRow{s.text(0), s.text(1), s.text(2), s.i64(3), s.i64(4), s.i64(5)};
+}
+
+std::vector<Store::CheckRow> Store::checks_in(const std::string& state) {
+    Stmt s(db_, "SELECT sha256, state, why, verified, bytes, at FROM burst_check WHERE state = ?");
+    s.bind(1, state);
+    std::vector<CheckRow> out;
+    while (s.step()) out.push_back(CheckRow{s.text(0), s.text(1), s.text(2), s.i64(3), s.i64(4), s.i64(5)});
+    return out;
+}
+
+long long Store::check_revision() {
+    Stmt s(db_, "SELECT coalesce(max(rev), 0) FROM burst_check");
+    return s.step() ? s.i64(0) : 0;
 }
 
 }  // namespace pna

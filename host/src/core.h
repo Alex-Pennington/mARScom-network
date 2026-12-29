@@ -524,6 +524,8 @@ private:
     // reception (docs/api.md, In box): a row read from the bytes being read
     // now (rx_sha_) takes their burst's block. Caller holds mu_.
     void tie_reception(const std::string& id);
+    // The content check of the live burst with this sha256 (mu_ held).
+    void put_check(const std::string& sha256, const BurstCheck& c);
     // A report of how the burst with this sha256 was heard: the block of each
     // row read from it that has none yet (or only "none"), and a line in the
     // DEC- row's events. Caller holds mu_.
