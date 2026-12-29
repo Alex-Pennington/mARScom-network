@@ -118,6 +118,9 @@ struct ControllerStatus {
     double at_unix = 0;      // when the answered status was read (wall clock)
     double age_s = 0;        // how long ago (this object's clock)
     std::string why;         // why the last read gave nothing (frequency-free)
+    // gale-key's own state (status.keyer): "answering", "not answering" or "not known"; "" when the last read gave
+    // none (no answer, a station with no gale-key, or an older controller).
+    std::string keyer;
     std::vector<ControllerRadio> radios;
     bool grants_known = false;
     ControllerGrants grants;
