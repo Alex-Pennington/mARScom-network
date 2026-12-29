@@ -235,7 +235,7 @@ struct FakeController {
             if (reported_grants.empty()) gs = "{" + gs + "}";
             else gs = reported_grants;
             return R"({"ok":true,)" + r + R"(,"key_cap":{"per_hour":6,"used":7,"resets_at":1797003660},"ready":true,"keyed":false,"ptt":"rts","grants":)" + gs +
-                   R"(,"why_not":["channel P1 is 13.579 MHz"],"waiting":[{"send":"K-9","service":"mars","channel":"P1","priority":60,"why":"waiting for the slot on 13.579 MHz"}],"dial_hz":13579246})";
+                   R"(,"why_not":["channel P1 is 13.579 MHz"],"keyer":{"state":"answering","ready":true,"why_not":[]},"waiting":[{"send":"K-9","service":"mars","channel":"P1","priority":60,"why":"waiting for the slot on 13.579 MHz"}],"dial_hz":13579246})";
         }
         return R"({"ok":false,"reason":"unknown cmd"})";
     }
