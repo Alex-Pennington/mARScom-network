@@ -44,6 +44,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -246,6 +247,21 @@ constexpr const char* kSisResultUnknown = "result unknown: check the log before 
 // Data link, Network management. No field ever holds a frequency: a label
 // that reads as one is dropped.
 
+// ---- The content check of a live burst (docs/api.md, In box, "check"). The burst
+// is in the in box before the check ends. The check marks it; it removes, holds,
+// acknowledges and answers nothing.
+// state: waiting, good (every byte verified), wrong, part (the check ran and
+// verified only `verified` of `bytes`), other (the check decoded other bytes),
+// none (no check was possible), no_result (no result came in time). verified
+// and bytes are -1 when not given.
+struct BurstCheck {
+    std::string state, why;  // state "": the controller's entry has no check field
+    long long verified = -1, bytes = -1;
+};
+// Which of two states of the same bytes is kept: the higher rank. A result
+// never goes back to a less informative one, and nothing replaces wrong.
+int check_rank(const std::string& state);
+
 // One entry of gale-rx's status.heard (greybeard-ale docs/station-controller.md).
 struct VoiceReception {
     std::string profile, boot;
@@ -261,6 +277,7 @@ struct HeardEntry {
     bool has_rate = false, has_quality = false;
     double rate_bps = 0, quality_db = 0;
     std::optional<VoiceReception> voice;
+    BurstCheck check;
 };
 // status.heard as read, newest first: every entry with a seq, a boot and a
 // 64-hex sha256. *has_list: the reply carries a heard array at all.
@@ -274,7 +291,11 @@ struct Reception {
     bool has_rate = false, has_quality = false;
     double rate_bps = 0, quality_db = 0;
     std::optional<VoiceReception> voice;
+    BurstCheck check;  // not part of the reception block
 };
+constexpr const char* kCheckNoResult = "gale-rx gave no check result in time";
+constexpr const char* kCheckNotReported = "gale-rx on this station reports no content check";
+constexpr const char* kCheckNotNamed = "the station controller named no content check for this burst";
 constexpr const char* kNoQuality = "the modem does not report quality";
 constexpr const char* kHeardWaiting = "no report yet: the controller's status is read at once and again 2 s later";
 constexpr const char* kHeardNoAnswer = "the controller's status did not answer";
@@ -525,6 +546,22 @@ public:
     void heard_wait(const std::string& service, const std::string& sha256);
     size_t heard_waiting();
     static constexpr int kHeardRecheckMs = 2000;
+    // Live bursts whose content check has not ended. While any waits, status is
+    // read every kCheckPollMs on a thread of its own; each entry's result is
+    // given once, on that thread with no lock of ours held. After kCheckLimitS
+    // with no result the state is no_result: the longest check measured on the
+    // stations took 13 s, and the checker holds at most 4 bursts behind the one
+    // it runs (about 65 s). A later result is still taken until kCheckLateS, the
+    // check program's own time limit, read every kCheckLatePollMs.
+    using SisCheck = std::function<void(const std::string& sha256, const BurstCheck& c)>;
+    void set_sis_check(SisCheck h);
+    // age_s: how long ago the wait began (a restart of the core).
+    void check_wait(const std::string& sha256, double age_s = 0);
+    void check_forget(const std::string& sha256);
+    size_t check_waiting();
+    void check_pass();  // one read now; public for tests
+    static constexpr int kCheckPollMs = 1000, kCheckLatePollMs = 5000;
+    static constexpr int kCheckLimitS = 120, kCheckLateS = 3600;
     // Frames handed down whose answer nobody is waiting for (the core stopped
     // before it came): each is settled from the controller's status.last
     // under the frame's sha256, on this object's thread, through the SIS
@@ -644,6 +681,17 @@ private:
     HeardMatcher matcher_;
     SisHeard sis_heard_;
     void heard_pass();  // on the worker thread
+
+    struct CheckWait {
+        double since = 0;     // clock_() when the wait began
+        bool expired = false; // no_result was given
+        std::set<std::string> seen;  // "boot|seq" whose result was given
+    };
+    std::map<std::string, CheckWait> check_waits_;  // by sha256
+    SisCheck sis_check_;
+    std::condition_variable check_cv_;
+    std::thread check_thread_;
+    void check_worker();
 
     std::shared_ptr<GaleKeyLink> link_;
     std::string outbox_;

@@ -40,8 +40,21 @@ void Core::set_gale_key(std::shared_ptr<GaleKey> g) {
             put_reception(sha256, r,
                           r.report == "controller" ? "from the station controller's status for " + shown_service(service)
                                                    : "no report from the station controller for " + shown_service(service));
+            // It answered and named no such burst (a 5066 node's traffic): no check will come.
+            if (r.report == "none" && r.why == heard_none_why(service)) {
+                put_check(sha256, BurstCheck{"none", kCheckNotNamed, -1, -1});
+                gk_->check_forget(sha256);
+            }
         });
     });
+    // The content check of a live burst, which ends after the burst is in the in box.
+    gk_->set_sis_check([this](const std::string& sha256, const BurstCheck& c) {
+        std::lock_guard<std::mutex> lk(mu_);
+        guarded("check", [&] { put_check(sha256, c); });
+    });
+    // Rows still waiting from before this start.
+    for (auto& c : store_.checks_in("waiting"))
+        gk_->check_wait(c.sha256, static_cast<double>(std::max<int64_t>(0, now_utc() - c.at)));
 }
 
 bool Core::key_checks(const Store::KeyRow& r, std::string* error, const std::string* channel) {
