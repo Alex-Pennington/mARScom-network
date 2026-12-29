@@ -2333,7 +2333,9 @@ int main() {
         auto becomes = [&](const std::string& id, const std::string& want) {
             return wait_for([&] { return state(id) == want; }, 8000);
         };
-        auto revision = [&] { return num(parsed(call(*st->core, {{"cmd", "status"}})), "checks"); };
+        auto revision = [&] {  // status leaves it out while no row has a check
+            return std::max(0LL, num(parsed(call(*st->core, {{"cmd", "status"}})), "checks"));
+        };
         auto events = [&](const std::string& id) {
             std::string all;
             JsonValue g = parsed(call(*st->core, {{"cmd", "get"}, {"id", id}}));
@@ -2365,7 +2367,7 @@ int main() {
             if (m.id.rfind("PLAIN-", 0) == 0 && has(m.body, "CHECK ONE")) pid = m.id;
         CHECK(!pid.empty() && state(pid) == "waiting");
         const auto before = st->core->get(pid);
-        const double rev = revision();
+        const auto rev = revision();
         CHECK(rev > 0);
         // Wrong: both rows are marked, and nothing else about them or what the station sends changes.
         const size_t reqs = f.count_reqs();
@@ -2427,7 +2429,7 @@ int main() {
         const std::string d = "ACROSS A RESTART";
         const auto sd = hear(d, waiting);
         CHECK(becomes(dec_id(d), "waiting"));
-        const double kept = revision();
+        const auto kept = revision();
         st.reset();
         f.set_check(sd, good);
         st = std::make_unique<Station>(base / "CK", cdir);
