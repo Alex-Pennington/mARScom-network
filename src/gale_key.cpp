@@ -358,14 +358,29 @@ std::vector<HeardEntry> heard_entries(const JsonValue& body, bool* has_list) {
                 (profile == "melpe-2400" && (x.mode == "2400S" || x.mode == "2400V")))
                 x.voice = VoiceReception{profile, x.boot, x.seq, v};
         }
+        if (const auto* check = member(e, "check"); check && check->is_object()) {
+            const std::string state = text_of(*check, "state");
+            x.check.state = check_rank(state) < 0 || state == "no_result" ? "none" : state;
+            x.check.why = no_frequency(text_of(*check, "why"));
+            if (num(*check, "verified", &v) && v >= 0) x.check.verified = static_cast<long long>(v);
+            if (num(*check, "bytes", &v) && v >= 0) x.check.bytes = static_cast<long long>(v);
+        }
         out.push_back(std::move(x));
     }
     return out;
 }
 
+int check_rank(const std::string& state) {
+    static const char* kOrder[] = {"waiting", "no_result", "none", "other", "part", "good", "wrong"};
+    for (int i = 0; i < 7; ++i)
+        if (state == kOrder[i]) return i;
+    return -1;
+}
+
 Reception reception_of(const HeardEntry& e) {
     Reception r;
     r.voice = e.voice;
+    r.check = e.check;
     r.report = "controller";
     r.service = e.service;
     r.channel = e.channel;
@@ -505,6 +520,7 @@ GaleKey::GaleKey(std::shared_ptr<GaleKeyLink> link, std::string outbox_dir)
         return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     };
     thread_ = std::thread([this] { worker(); });
+    check_thread_ = std::thread([this] { check_worker(); });
     busy_thread_ = std::thread([this] { busy_worker(); });
     std::lock_guard<std::mutex> g(g_reg_mu);
     registry().insert(this);
@@ -525,8 +541,11 @@ void GaleKey::halt() {
         jobs_.clear();
         sis_result_ = nullptr;  // no SIS answer reaches a core going away
         sis_rx_ = nullptr;      // nor received traffic
+        sis_check_ = nullptr;
     }
     cv_.notify_all();
+    check_cv_.notify_all();
+    if (check_thread_.joinable() && check_thread_.get_id() != std::this_thread::get_id()) check_thread_.join();
     busy_cv_.notify_all();
     if (thread_.joinable() && thread_.get_id() != std::this_thread::get_id()) thread_.join();
     // A grant or revoke still answered busy is not asked again: the core is going away.
@@ -1713,6 +1732,90 @@ void GaleKey::heard_wait(const std::string& service, const std::string& sha256) 
         heard_kick_ = true;
     }
     cv_.notify_all();
+}
+
+void GaleKey::set_sis_check(SisCheck h) {
+    std::lock_guard<std::mutex> g(mu_);
+    sis_check_ = std::move(h);
+}
+
+void GaleKey::check_wait(const std::string& sha256, double age_s) {
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (stop_) return;
+        CheckWait w;
+        w.since = clock_() - age_s;
+        check_waits_[sha256] = std::move(w);  // the same bytes again: a new wait
+    }
+    check_cv_.notify_all();
+}
+
+void GaleKey::check_forget(const std::string& sha256) {
+    std::lock_guard<std::mutex> g(mu_);
+    check_waits_.erase(sha256);
+}
+
+size_t GaleKey::check_waiting() {
+    std::lock_guard<std::mutex> g(mu_);
+    return check_waits_.size();
+}
+
+void GaleKey::check_worker() {
+    std::unique_lock<std::mutex> lk(mu_);
+    while (!stop_) {
+        if (check_waits_.empty()) {
+            check_cv_.wait(lk, [this] { return stop_ || !check_waits_.empty(); });
+            continue;
+        }
+        bool fresh = false;
+        for (auto& [sha, w] : check_waits_) fresh = fresh || !w.expired;
+        check_cv_.wait_for(lk, std::chrono::milliseconds(fresh ? kCheckPollMs : kCheckLatePollMs),
+                           [this] { return stop_; });
+        if (stop_) return;
+        lk.unlock();
+        check_pass();
+        lk.lock();
+    }
+}
+
+void GaleKey::check_pass() {
+    if (!check_waiting()) return;
+    GaleKeyReply st = status();
+    std::vector<std::pair<std::string, BurstCheck>> out;
+    SisCheck f;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        const auto entries = st.answered && st.ok ? heard_entries(st.body) : std::vector<HeardEntry>();
+        const double now = clock_();
+        for (auto it = check_waits_.begin(); it != check_waits_.end();) {
+            CheckWait& w = it->second;
+            bool pending = false, ended = false;
+            for (auto e = entries.rbegin(); e != entries.rend(); ++e) {  // oldest first
+                if (e->sha256 != it->first) continue;
+                if (e->check.state == "waiting") {
+                    pending = true;
+                    continue;
+                }
+                ended = true;
+                if (!w.seen.insert(e->boot + "|" + std::to_string(e->seq)).second) continue;
+                BurstCheck c = e->check;
+                if (c.state.empty()) c = BurstCheck{"none", kCheckNotReported, -1, -1};
+                out.emplace_back(it->first, std::move(c));
+            }
+            const double age = now - w.since;
+            if (!(ended && !pending) && !w.expired && age >= kCheckLimitS) {
+                w.expired = true;
+                out.emplace_back(it->first, BurstCheck{"no_result", kCheckNoResult, -1, -1});
+            }
+            if ((ended && !pending) || age >= kCheckLateS)
+                it = check_waits_.erase(it);
+            else
+                ++it;
+        }
+        f = sis_check_;
+    }
+    for (auto& [sha, c] : out)
+        if (f) f(sha, c);
 }
 
 size_t GaleKey::heard_waiting() {

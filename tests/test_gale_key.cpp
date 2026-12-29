@@ -471,6 +471,11 @@ int main() {
                                            "\"rate_bps\":600,\"interleave\":\"S\",\"quality_db\":null,"
                                            "\"carrier_utc\":\"2099-01-01T00:00:00.000Z\",\"no_carrier_utc\":\"2099-01-01T00:00:02.000Z\"");
             parse_json("{\"heard\":[" + good + ",{\"seq\":2,\"boot\":\"B\",\"sha256\":\"short\"},{\"boot\":\"B\"}]}", v);
+            // The content check's order: what is better known is kept, wrong above all.
+            CHECK(check_rank("waiting") < check_rank("no_result") && check_rank("no_result") < check_rank("none"));
+            CHECK(check_rank("none") < check_rank("other") && check_rank("other") < check_rank("part"));
+            CHECK(check_rank("part") < check_rank("good") && check_rank("good") < check_rank("wrong"));
+            CHECK(check_rank("real") < 0);
             bool has_list = false;
             auto es = heard_entries(v, &has_list);
             CHECK(has_list && es.size() == 1);
