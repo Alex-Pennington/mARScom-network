@@ -1603,6 +1603,9 @@ void GaleKey::take_radio(const GaleKeyReply& r) {
     const auto* grants = r.answered && r.ok ? member(r.body, "grants") : nullptr;
     ctl_.grants_known = grants && grants->is_array();
     ctl_.grants = ctl_.grants_known ? read_controller_grants(*grants) : ControllerGrants{};
+    const auto* keyer = r.answered && r.ok ? member(r.body, "keyer") : nullptr;
+    ctl_.keyer = keyer ? text_of(*keyer, "state") : std::string();
+    if (ctl_.keyer != "answering" && ctl_.keyer != "not answering" && ctl_.keyer != "not known") ctl_.keyer.clear();
     radio_ = rr;
     if (got) {
         ctl_.answered = true;
