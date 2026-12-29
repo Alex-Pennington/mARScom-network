@@ -2412,6 +2412,46 @@ int main() {
         CHECK(wait_for([&] { return has(events(dec_id(b)), "The mark stays wrong"); }, 6000));
         CHECK(state(dec_id(b)) == "wrong");
 
+        // Two receptions of equal bytes, one row. Each entry gets its own result, and the first's
+        // arrives after the second was received: good then wrong, wrong then good, and the second
+        // ended while the first still waits.
+        auto twice = [&](const std::string& data, const std::string& second) {
+            const auto first = hear(data, waiting);
+            CHECK(becomes(dec_id(data), "waiting"));
+            return std::pair{first, hear(data, second)};
+        };
+        {
+            const auto [s1, s2] = twice("GOOD THEN WRONG", waiting);
+            f.set_check(s1, good);
+            CHECK(becomes(dec_id("GOOD THEN WRONG"), "good"));
+            f.set_check(s2, R"({"state":"wrong"})");
+            CHECK(becomes(dec_id("GOOD THEN WRONG"), "wrong"));
+        }
+        {
+            const auto [s1, s2] = twice("WRONG THEN GOOD", waiting);
+            f.set_check(s1, R"({"state":"wrong"})");
+            CHECK(becomes(dec_id("WRONG THEN GOOD"), "wrong"));
+            f.set_check(s2, good);
+            CHECK(wait_for([&] { return has(events(dec_id("WRONG THEN GOOD")), "The mark stays wrong"); }, 6000));
+            CHECK(state(dec_id("WRONG THEN GOOD")) == "wrong");
+            CHECK(wait_for([&] { return st->gk->check_waiting() == 0; }, 3000));
+        }
+        {
+            const auto [s1, s2] = twice("SECOND ENDS FIRST", good);
+            (void)s2;
+            CHECK(becomes(dec_id("SECOND ENDS FIRST"), "good"));
+            CHECK(st->gk->check_waiting() == 1);  // the first is still awaited
+            f.set_check(s1, R"({"state":"wrong"})");
+            CHECK(becomes(dec_id("SECOND ENDS FIRST"), "wrong"));
+        }
+        {
+            const auto [s1, s2] = twice("SECOND HAS NO CHECK", R"({"state":"none"})");
+            (void)s2;
+            CHECK(becomes(dec_id("SECOND HAS NO CHECK"), "none"));
+            f.set_check(s1, good);
+            CHECK(becomes(dec_id("SECOND HAS NO CHECK"), "good"));
+        }
+
         // No result in time: no row waits for ever. A later result is still taken.
         const std::string c = "SLOW CHECK";
         const auto sc = hear(c, waiting);
