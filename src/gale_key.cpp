@@ -37,6 +37,17 @@ GaleKeyReply not_reached(const std::string& why) {
     return r;
 }
 
+// A y that can lead to a transmission: every one but a step that keys nothing
+// and grants nothing that keys.
+bool keying_step(const std::string& s) { return s == "bench" || s == "first_on_air" || s == "ale_answer"; }
+
+GaleKeyReply emcon_refusal() {
+    GaleKeyReply r;
+    r.reached = r.answered = true;
+    r.reason = kEmconSince;
+    return r;
+}
+
 const JsonValue* member(const JsonValue& v, const char* k) { return v.is_object() ? v.get(k) : nullptr; }
 
 std::string text_of(const JsonValue& v, const char* k) {
@@ -589,8 +600,54 @@ void GaleKey::set_around(Around around) {
     around_ = std::move(around);
 }
 
+uint64_t GaleKey::emcon_period() {
+    std::lock_guard<std::mutex> g(mu_);
+    return emcon_period_;
+}
+
+bool GaleKey::emcon_since(uint64_t period) { return emcon_period() != period; }
+
+void GaleKey::drop_for_emcon() {
+    TellGone tg{*this};
+    std::lock_guard<std::mutex> g(mu_);
+    ++emcon_period_;
+    drop_expired();
+    for (auto it = held_.begin(); it != held_.end();) {
+        if (it->second.kind == "step" && !keying_step(it->second.step)) {
+            ++it;
+            continue;
+        }
+        gone(it->second, "EMCON was switched on");
+        emcon_dropped_[it->first] = it->second.until;
+        it = held_.erase(it);
+    }
+}
+
+bool GaleKey::dropped_for_emcon(const std::string& prepare_id) {
+    std::lock_guard<std::mutex> g(mu_);
+    const auto d = emcon_dropped_.find(prepare_id);
+    return d != emcon_dropped_.end() && clock_() <= d->second;
+}
+
+GaleKey::Sending::Sending(GaleKey& k, uint64_t period) : k_(k) {
+    std::lock_guard<std::mutex> g(k_.mu_);
+    ok_ = period == k_.emcon_period_;
+    if (ok_) ++k_.sending_;
+}
+
+GaleKey::Sending::~Sending() {
+    if (!ok_) return;
+    std::lock_guard<std::mutex> g(k_.mu_);
+    --k_.sending_;
+}
+
+bool GaleKey::sending() {
+    std::lock_guard<std::mutex> g(mu_);
+    return sending_ > 0;
+}
+
 GaleKeyReply GaleKey::send_key(const KeyItem& it, const std::string& request, const std::string& sha256,
-                                  const std::string& standing) {
+                                  const std::string& standing, const uint64_t* period) {
     Around a;
     {
         std::lock_guard<std::mutex> g(mu_);
@@ -598,7 +655,13 @@ GaleKeyReply GaleKey::send_key(const KeyItem& it, const std::string& request, co
     }
     // The local SIS binding supplies the standing mode for an automatic send.
     std::function<GaleKeyReply()> send = [this, &request] { return ask(request); };
-    if (sis_) send = [this, &it, &standing, &sha256] { return submit_sis(it, standing, sha256); };
+    if (sis_) send = [this, &it, &standing, &sha256, period] { return submit_sis(it, standing, sha256, period); };
+    // Looked at as late as can be: after around, which may wait.
+    if (period)
+        send = [this, send, period] {
+            Sending s(*this, *period);
+            return s.ok() ? send() : not_reached(kEmconSince);
+        };
     if (!a) return send();
     return a(it, send);
 }
@@ -669,6 +732,8 @@ std::string GaleKey::new_id(const char* prefix) {
 
 void GaleKey::drop_expired() {
     const double now = clock_();
+    for (auto it = emcon_dropped_.begin(); it != emcon_dropped_.end();)
+        it = now > it->second ? emcon_dropped_.erase(it) : std::next(it);
     for (auto it = held_.begin(); it != held_.end();) {
         if (now > it->second.until) {
             gone(it->second, "the y expired unanswered");
@@ -690,6 +755,7 @@ GaleKey::Prepared GaleKey::prepare(const KeyItem& it) {
     TellGone tg{*this};
     if (sis_) return prepare_sis(it);
     Prepared p;
+    const uint64_t period = emcon_period();
     // gale-key binds its token to the WAV's bytes, so a prepare is only for a
     // burst already whole in the outbox, never for the next one written.
     const std::string wav = wav_path(it.burst);
@@ -751,9 +817,14 @@ GaleKey::Prepared GaleKey::prepare(const KeyItem& it) {
     h.sha256 = digest;
     h.conn = KeyConnection::current();
     h.token = token;
+    h.emcon = period;
     {
         std::lock_guard<std::mutex> g(mu_);
         drop_expired();
+        if (period != emcon_period_) {
+            p.error = kEmconSince;
+            return p;
+        }
         for (auto x = held_.begin(); x != held_.end();) {
             if (x->second.kind == "air" && x->second.item.burst == it.burst) x = held_.erase(x);
             else ++x;
@@ -792,6 +863,7 @@ GaleKey::Prepared GaleKey::prepare_standing(const std::string& mode, const std::
     // Also with link = controller: a grant carries the token of gale-key's
     // standing prepare, so prepare kind standing:MODE stays on the local socket
     // (greybeard-ale docs/station-controller.md, Network management).
+    const uint64_t period = emcon_period();
     JsonWriter w0;
     w0.begin_object().field("cmd", "prepare").field("kind", "standing:" + mode).field("service", service).end_object();
     GaleKeyReply r = ask(w0.str());
@@ -850,9 +922,14 @@ GaleKey::Prepared GaleKey::prepare_standing(const std::string& mode, const std::
     h.service = service;
     h.conn = KeyConnection::current();
     h.token = token;
+    h.emcon = period;
     {
         std::lock_guard<std::mutex> g(mu_);
         drop_expired();
+        if (period != emcon_period_) {
+            p.error = kEmconSince;
+            return p;
+        }
         h.id = new_id();
         h.at = clock_();
         h.until = h.at + life;
@@ -887,7 +964,11 @@ bool GaleKey::take_kind(const std::string& prepare_id, const std::string& want, 
     std::lock_guard<std::mutex> g(mu_);
     auto it = held_.find(prepare_id);
     if (it == held_.end()) {
-        if (error) *error = "no such y dialog held (cancelled, used or expired): open it again";
+        const auto d = emcon_dropped_.find(prepare_id);
+        if (error)
+            *error = d != emcon_dropped_.end() && clock_() <= d->second
+                         ? kEmconSince
+                         : "no such y dialog held (cancelled, used or expired): open it again";
         return false;
     }
     if (const std::string have = confirm_kind(it->second.kind); have != want) {
@@ -940,6 +1021,7 @@ std::string GaleKey::hold_step(Held h, double sent_at, double life_s, int* expir
     TellGone tg{*this};
     std::lock_guard<std::mutex> g(mu_);
     drop_expired();
+    if (keying_step(h.step) && h.emcon != emcon_period_) return "";
     for (auto x = held_.begin(); x != held_.end();) {
         if (x->second.kind == "step" && x->second.step == h.step) x = held_.erase(x);
         else ++x;
@@ -969,6 +1051,7 @@ std::string GaleKey::hold_ale_call(Held h, int* expires_s) {
     TellGone tg{*this};
     std::lock_guard<std::mutex> g(mu_);
     drop_expired();
+    if (h.emcon != emcon_period_) return "";
     h.kind = "ale_call";
     h.conn = KeyConnection::current();
     h.token.clear();
@@ -1045,7 +1128,7 @@ bool GaleKey::unchanged(const Held& h, std::string* error) const {
 GaleKeyReply GaleKey::key(const Held& h) {
     if (sis_) {
         // The y's sha256 goes with it: the bytes submitted are the bytes checked.
-        GaleKeyReply r = send_key(h.item, "", h.sha256);
+        GaleKeyReply r = send_key(h.item, "", h.sha256, "", &h.emcon);
         note(h.item.msg_id, "handed " + h.item.burst + " (" + shown_(h.item.service) + ") to the station controller on SAP 13 " +
                                 "on the operator's y, for " + h.item.channel + ": " +
                                 (r.reached ? std::string("its SIS answer decides") : no_frequency(r.reason)));
@@ -1054,7 +1137,7 @@ GaleKeyReply GaleKey::key(const Held& h) {
     JsonWriter t;
     t.begin_object().field("token", h.token).end_object();
     const std::string tok = t.str().substr(1, t.str().size() - 2);  // "token":"..."
-    GaleKeyReply r = send_key(h.item, air_request("key", h.item, "local", tok));
+    GaleKeyReply r = send_key(h.item, air_request("key", h.item, "local", tok), "", "", &h.emcon);
     note(h.item.msg_id, "handed " + h.item.burst + " to the controller on the operator's y: " +
                             (r.answered ? (r.ok && r.accepted ? std::string("it accepted it")
                                                               : "it answered " + no_frequency(r.reason))
@@ -1085,12 +1168,15 @@ std::string n_times(int n) { return std::to_string(n) + (n == 1 ? " time" : " ti
 std::string n_secs(double s) { return std::to_string(static_cast<long long>(s + 0.5)) + " s"; }
 }  // namespace
 
-void GaleKey::granted(const Held& h, const GaleKeyReply& r, int busy) {
-    const bool on = r.answered && r.ok;
+bool GaleKey::granted(const Held& h, const GaleKeyReply& r, int busy) {
+    bool on = r.answered && r.ok, stale = false;
     const std::string after = busy ? " (after " + n_times(busy) + " busy: keyed)" : std::string();
     {
         std::lock_guard<std::mutex> g(mu_);
-        if (on) {
+        if (on && h.emcon != emcon_period_) {
+            stale = true;
+            on = false;
+        } else if (on) {
             if (h.mode == "machine") ++machine_epoch_;
             standing_[h.mode] = true;
             standing_service_[h.mode] = h.service;
@@ -1100,7 +1186,8 @@ void GaleKey::granted(const Held& h, const GaleKeyReply& r, int busy) {
         }
     }
     note("", on ? "standing " + h.mode + " ON: the controller granted it on the operator's y" + after
-                : "standing " + h.mode + " not granted: " + no_frequency(r.reason) + after);
+                : "standing " + h.mode + " not granted: " + (stale ? std::string(kEmconSince) : no_frequency(r.reason)) + after);
+    return !stale;
 }
 
 void GaleKey::revoked(const std::string& mode, const std::string& why, const GaleKeyReply& r, int busy) {
@@ -1135,11 +1222,15 @@ GaleKeyReply GaleKey::grant(const Held& h) {
         r.reason = "busy: keyed: a revoke of " + h.mode + " is still being asked";
         return busy_wait(std::move(b), t0, r);
     }
+    // Over the request and over the revoke of a grant EMCON overtook.
+    Sending sending(*this, h.emcon);
+    if (!sending.ok()) return emcon_refusal();
     GaleKeyReply r = ask(grant_request(h));
     ol.unlock();
     if (!controller_busy(r)) {
-        granted(h, r, 0);
-        return r;
+        if (granted(h, r, 0)) return r;
+        revoke(h.mode, "EMCON on");
+        return emcon_refusal();
     }
     b.busy = 1;
     return busy_wait(std::move(b), t0, r);
@@ -1297,6 +1388,13 @@ void GaleKey::busy_pass() {
                 busy_cv_.notify_all();
                 continue;
             }
+            Sending sending(*this, b.h.emcon);
+            if (!sending.ok()) {
+                settle(emcon_refusal());
+                ol.unlock();
+                busy_cv_.notify_all();
+                continue;
+            }
             GaleKeyReply r = ask(grant_request(b.h));
             if (controller_busy(r)) {
                 std::lock_guard<std::mutex> g(mu_);
@@ -1304,9 +1402,10 @@ void GaleKey::busy_pass() {
                     if (x.id == id) ++x.busy;
                 continue;
             }
-            if (!settle(r)) continue;
+            const bool stale = r.ok && emcon_since(b.h.emcon);
+            if (!settle(stale ? emcon_refusal() : r)) continue;
             ol.unlock();
-            granted(b.h, r, b.busy);
+            if (!granted(b.h, r, b.busy)) revoke(b.h.mode, "EMCON on");
             busy_cv_.notify_all();
             continue;
         }
@@ -2020,6 +2119,7 @@ std::string GaleKey::send_channel(const std::string& service, std::string* why) 
 GaleKey::Prepared GaleKey::prepare_sis(const KeyItem& it) {
     TellGone tg{*this};
     Prepared p;
+    const uint64_t period = emcon_period();
     const std::string path = wav_path(it.burst);
     std::string bytes;
     if (it.burst.empty() || !read_whole(path, bytes) || bytes.empty()) {
@@ -2062,9 +2162,14 @@ GaleKey::Prepared GaleKey::prepare_sis(const KeyItem& it) {
     h.wav = path;
     h.sha256 = sha256_hex(bytes);
     h.conn = KeyConnection::current();
+    h.emcon = period;
     {
         std::lock_guard<std::mutex> g(mu_);
         drop_expired();
+        if (period != emcon_period_) {
+            p.error = kEmconSince;
+            return p;
+        }
         for (auto x = held_.begin(); x != held_.end();) {
             if (x->second.kind == "air" && x->second.item.burst == it.burst) x = held_.erase(x);
             else ++x;
@@ -2108,7 +2213,8 @@ bool GaleKey::linked_arq(const std::string& service, const std::string& to) {
     return false;
 }
 
-GaleKeyReply GaleKey::submit_sis(const KeyItem& it, const std::string& standing, const std::string& sha256) {
+GaleKeyReply GaleKey::submit_sis(const KeyItem& it, const std::string& standing, const std::string& sha256,
+                                  const uint64_t* period) {
     GaleKeyReply r;
     // Read once. These bytes are checked against the y's sha256, and these
     // bytes are submitted: the file is not read again in between.
@@ -2140,7 +2246,7 @@ GaleKeyReply GaleKey::submit_sis(const KeyItem& it, const std::string& standing,
     s.arq = it.transport == "arq" || (it.transport.empty() && linked_arq(it.service, it.to));
     if (s.arq) s.arq_peer = it.to;
     std::string why;
-    const auto metadata = [this, &s, &standing, &it](uint8_t sap, std::string* error) {
+    const auto metadata = [this, &s, &standing, &it, period](uint8_t sap, std::string* error) {
         JsonWriter w;
         w.begin_object().field("cmd", "sis_payload_mode").field("service", s.service)
             .field("sap", static_cast<int>(sap)).field("sha256", s.sha256)
@@ -2149,6 +2255,11 @@ GaleKeyReply GaleKey::submit_sis(const KeyItem& it, const std::string& standing,
         if (!it.required_channel.empty()) w.field("required_channel", it.required_channel);
         w.end_object();
         const auto reply = ask_within(w.str(), 2000);
+        // EMCON ordered while the controller was asked: the frame is not written.
+        if (period && emcon_since(*period)) {
+            if (error) *error = kEmconSince;
+            return false;
+        }
         if (reply.ok && !it.required_channel.empty() &&
             text_of(reply.body, "required_channel") != it.required_channel) {
             if (error) *error = "the station controller did not accept the required net channel";

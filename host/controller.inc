@@ -35,8 +35,8 @@ void Core::set_gale_key(std::shared_ptr<GaleKey> g) {
     // How each indication was heard, from the controller's status.heard, on
     // GaleKey's thread with none of its locks held (docs/api.md, "reception").
     gk_->set_sis_heard([this](const std::string& service, const std::string& sha256, const Reception& r) {
-        std::lock_guard<std::mutex> lk(mu_);
         guarded("reception", [&] {
+            StoreTurn g(*this, Turn::traffic);
             put_reception(sha256, r,
                           r.report == "controller" ? "from the station controller's status for " + shown_service(service)
                                                    : "no report from the station controller for " + shown_service(service));
@@ -49,8 +49,10 @@ void Core::set_gale_key(std::shared_ptr<GaleKey> g) {
     });
     // The content check of a live burst, which ends after the burst is in the in box.
     gk_->set_sis_check([this](const std::string& sha256, const BurstCheck& c) {
-        std::lock_guard<std::mutex> lk(mu_);
-        guarded("check", [&] { put_check(sha256, c); });
+        guarded("check", [&] {
+            StoreTurn g(*this, Turn::traffic);
+            put_check(sha256, c);
+        });
     });
     // Rows still waiting from before this start.
     for (auto& c : store_.checks_in("waiting"))
@@ -109,7 +111,12 @@ bool Core::key_item(const std::string& msg_id, const std::string& burst, KeyItem
 }
 
 bool Core::claim_key(const KeyItem& it, std::string* error) {
-    std::lock_guard<std::mutex> g(mu_);
+    // A key order is answered at once, and keys only what is committed.
+    StoreTurn g(*this, Turn::once);
+    if (!g) {
+        if (error) *error = "not keyed: the message store is busy";
+        return false;
+    }
     auto r = store_.key_row(it.msg_id);
     if (!r) {
         if (error) *error = "no outgoing message " + it.msg_id;
@@ -130,17 +137,23 @@ bool Core::claim_key(const KeyItem& it, std::string* error) {
         if (error) *error = "the controller already has " + it.burst;
         return false;
     }
+    try {
+        g.commit();
+    } catch (const std::exception& e) {
+        if (error) *error = std::string("not keyed: ") + e.what();
+        return false;
+    }
     return true;
 }
 
 void Core::unclaim_key(const KeyItem& it) {
-    std::lock_guard<std::mutex> g(mu_);
+    StoreTurn g(*this, Turn::traffic);
     store_.unclaim_key(it.msg_id, it.burst);
 }
 
 void Core::undo_on_n(const std::string& out_id, const std::string& qsl_of, int64_t qsl_at) {
     if (out_id.empty()) return;
-    std::lock_guard<std::mutex> g(mu_);
+    StoreTurn g(*this, Turn::operate);
     YUndo u;
     u.qsl_of = qsl_of;
     u.qsl_at = qsl_at;
@@ -148,8 +161,8 @@ void Core::undo_on_n(const std::string& out_id, const std::string& qsl_of, int64
 }
 
 void Core::y_unanswered() {
-    std::lock_guard<std::mutex> g(mu_);
-    undo_unanswered();
+    StoreTurn g(*this, Turn::once);
+    if (g) undo_unanswered();  // else the loop does it
 }
 
 // Caller holds mu_.
@@ -190,7 +203,7 @@ void Core::undo_unanswered() {
 void Core::set_key_mode(const std::string& msg_id, const std::string& mode) {
     // ALE control grants cover the controller's frames only.
     if (!core_standing_mode(mode) || mode == "ale" || mode == "ale_follow_on") return;
-    std::lock_guard<std::mutex> g(mu_);
+    StoreTurn g(*this, Turn::operate);
     store_.set_key_mode(msg_id, mode);
 }
 
@@ -238,7 +251,12 @@ void Core::key_answers(bool machine_on) {
         gk_->key_standing(
             KeyItem{a.about, burst, a.world, a.channel, a.dst, false, {}, {}, {}, epoch}, "machine",
             [this](const KeyItem& it) {
-                std::lock_guard<std::mutex> g(mu_);
+                StoreTurn g(*this, Turn::once);
+                if (!g) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (auto x = answer_bursts_.find(it.burst); x != answer_bursts_.end()) x->second.queued = false;
+                    return false;  // the loop offers it again
+                }
                 auto x = answer_bursts_.find(it.burst);
                 if (x == answer_bursts_.end()) return false;
                 x->second.queued = false;
@@ -252,7 +270,7 @@ void Core::key_answers(bool machine_on) {
             },
             [this](const KeyItem& it, const GaleKeyReply& rep) {
                 if (rep.reached && (!rep.answered || rep.accepted)) return;  // its result file decides
-                std::lock_guard<std::mutex> g(mu_);
+                StoreTurn g(*this, Turn::traffic);
                 auto x = answer_bursts_.find(it.burst);
                 if (x == answer_bursts_.end()) return;
                 if (rep.answered) {
@@ -294,17 +312,23 @@ void Core::key_automatic() {
         gk_->key_standing(
             KeyItem{r.id, r.burst, r.world, r.channel, r.dst, false, r.payload_mode, r.transport}, r.mode,
             [this, mode = r.mode](const KeyItem& it) {
-                std::lock_guard<std::mutex> g(mu_);
+                StoreTurn g(*this, Turn::once);
+                if (!g) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    key_queued_.erase(it.msg_id);
+                    return false;  // the loop offers it again
+                }
                 key_queued_.erase(it.msg_id);
                 auto row = store_.key_row(it.msg_id);
                 std::string why;
                 // Still that mode's: an operator's requeue or release made it his own.
                 if (!row || row->burst != it.burst || row->mode != mode || !key_checks(*row, &why)) return false;
-                return store_.claim_key(it.msg_id, it.burst);
+                if (!store_.claim_key(it.msg_id, it.burst)) return false;
+                return guarded("claim", [&] { g.commit(); });  // committed, then keyed
             },
             [this](const KeyItem& it, const GaleKeyReply& rep) {
                 if (rep.reached && (!rep.answered || rep.accepted)) return;  // its result file decides
-                std::lock_guard<std::mutex> g(mu_);
+                StoreTurn g(*this, Turn::traffic);
                 if (rep.answered) {
                     // Refused at the controller: no result file comes, so the refusal decides.
                     auto row = store_.key_row(it.msg_id);
@@ -336,7 +360,7 @@ void Core::no_grant_for(const std::string& service, const std::string& why) {
 
 void Core::handle_key_result(const std::string& burst, bool keyed, const std::string& why, const std::string& by,
                              bool delivered, bool undelivered) {
-    std::lock_guard<std::mutex> g(mu_);
+    StoreTurn g(*this, Turn::traffic);
     auto id = store_.id_by_burst(burst);
     auto m = id ? store_.get(*id) : std::nullopt;
     // A result, keyed or refused, is final for this burst: the core's outbox
@@ -413,7 +437,7 @@ void Core::handle_key_result(const std::string& burst, bool keyed, const std::st
 }
 
 void Core::handle_key_unknown(const std::string& burst, const std::string& why) {
-    std::lock_guard<std::mutex> g(mu_);
+    StoreTurn g(*this, Turn::traffic);
     auto id = store_.id_by_burst(burst);
     auto m = id ? store_.get(*id) : std::nullopt;
     const std::string said = "the station controller does not say whether it was keyed";

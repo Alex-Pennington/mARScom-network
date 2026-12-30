@@ -124,29 +124,36 @@ int Ops::book_import(const std::string& csv, const std::string& source, std::vec
     };
     int n = 0, line = 1;
     std::lock_guard<std::recursive_mutex> g(mu_);
-    exec("BEGIN");
-    while (csv_row(in, &row)) {
-        ++line;
-        if (row.size() == 1 && book_key(row[0]).empty()) continue;
-        BookEntry e;
-        e.name = get("name");
-        e.kind = get("kind");
-        e.call = get("call");
-        e.ri = get("ri");
-        e.ale = get("ale");
-        e.members = split(get("members"), ";|");
-        e.note = get("note");
-        e.world = get("world");
-        if (e.world.empty()) e.world = get("service");
-        if (e.world.empty()) e.world = service;
-        e.source = source.empty() ? "import" : source;
-        std::string err;
-        if (book_put(e, &err))
-            ++n;
-        else if (errors)
-            errors->push_back("line " + std::to_string(line) + ": " + err);
+    // The write lock from the start: nothing read here can go stale before the
+    // first write. A row that fails takes the whole import back.
+    exec("BEGIN IMMEDIATE");
+    try {
+        while (csv_row(in, &row)) {
+            ++line;
+            if (row.size() == 1 && book_key(row[0]).empty()) continue;
+            BookEntry e;
+            e.name = get("name");
+            e.kind = get("kind");
+            e.call = get("call");
+            e.ri = get("ri");
+            e.ale = get("ale");
+            e.members = split(get("members"), ";|");
+            e.note = get("note");
+            e.world = get("world");
+            if (e.world.empty()) e.world = get("service");
+            if (e.world.empty()) e.world = service;
+            e.source = source.empty() ? "import" : source;
+            std::string err;
+            if (book_put(e, &err))
+                ++n;
+            else if (errors)
+                errors->push_back("line " + std::to_string(line) + ": " + err);
+        }
+        exec("COMMIT");
+    } catch (...) {
+        if (!sqlite3_get_autocommit(db_)) sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+        throw;
     }
-    exec("COMMIT");
     return n;
 }
 

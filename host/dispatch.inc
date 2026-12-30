@@ -82,24 +82,37 @@ std::optional<Store::ReceptionRow> Core::reception(const std::string& id) {
 }
 
 void Core::tick() {
-    std::lock_guard<std::mutex> g(mu_);
-    if (link_) {
-        // Log when the clock source changes, so the log shows when message
-        // times stopped (or started) coming from WWV.
-        LinkState ls = link_->state();
-        std::string c = ls.reachable ? (ls.clock == "wwv" ? "wwv" : "host") : "";
-        if (!c.empty() && c != told_clock_) {
-            log("", c == "wwv" ? "clock set by WWV" : "clock not set by WWV: times come from this computer's clock");
-            told_clock_ = c;
+    run_after();  // no lock held
+    {
+        // What is not in the store is done at every pass, also while the store is busy.
+        std::lock_guard<std::mutex> g(mu_);
+        write_waiting();
+        if (link_) {
+            // Log when the clock source changes, so the log shows when message
+            // times stopped (or started) coming from WWV.
+            LinkState ls = link_->state();
+            std::string c = ls.reachable ? (ls.clock == "wwv" ? "wwv" : "host") : "";
+            if (!c.empty() && c != told_clock_) {
+                log("", c == "wwv" ? "clock set by WWV" : "clock not set by WWV: times come from this computer's clock");
+                told_clock_ = c;
+            }
         }
+        // Keys past their receive hold are zeroized (keys.h).
+        if (keys_)
+            for (auto& line : keys_->sweep()) log("", line);
+        if (gk_) gk_->held();  // drops y dialogs past their time
     }
-    // Keys past their receive hold are zeroized (keys.h).
-    if (keys_)
-        for (auto& line : keys_->sweep()) log("", line);
+    if (turns_waiting_) return;  // received traffic first: an ack that waits is read before its timer
+    StoreTurn turn(*this, Turn::once);
+    if (!turn) return;
     if (ops_ && std::chrono::steady_clock::now() >= next_sched_) {
         // Scheduled nets: open the ones set to open themselves, say the rest once.
         next_sched_ = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        for (auto& line : ops_->sched_tick()) log("", line);
+        after_commit([ops = ops_] {
+            Lines lines;
+            for (auto& line : ops->sched_tick()) lines.emplace_back("", line);
+            return lines;
+        });
     }
     // Messages whose ack is overdue go again, or wait as unacked.
     if (cfg_.ack_timeout_s > 0)
@@ -172,6 +185,7 @@ void Core::tick() {
             if (!a.orderwire) store_.frame_ack(a.f.id, "refused", why);
             return;
         }
+        turn.commit();  // what the ack answers is stored before it leaves
         if (modem_->send(a.raw.empty() ? encode(a.f) : a.raw + "\r\n")) {
             acks_.pop_front();
             sent_with_ack_waiting_ = false;
@@ -253,6 +267,7 @@ void Core::tick() {
     } else {
         store_.mark_sending(f.id);
     }
+    turn.commit();  // the attempt is stored before the bytes leave
     if (modem_->send(bytes)) {
         sent_with_ack_waiting_ = !acks_.empty();
         on_air_ = f;
@@ -289,7 +304,7 @@ void Core::loop() {
 }
 
 void Core::handle_tx_done(bool ok, const std::string& err) {
-    std::lock_guard<std::mutex> g(mu_);
+    StoreTurn g(*this, Turn::traffic);
     if (!on_air_) return;
     Frame f = *on_air_;
     const bool plain = on_air_plain_;

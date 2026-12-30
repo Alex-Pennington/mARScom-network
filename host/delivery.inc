@@ -11,7 +11,7 @@ bool Core::handed_down(const Message& m, std::string* error) {
 }
 
 bool Core::cancel(const std::string& id, std::string* error, const std::string& by) {
-    std::lock_guard<std::mutex> g(mu_);
+    StoreTurn g(*this, Turn::operate);
     auto m = store_.get(id);
     if (!m || m->direction != "out") return refuse(error, "no message " + id + " of ours");
     if (on_air_ && on_air_->id == id && on_air_->type == FrameType::Msg)
@@ -33,7 +33,7 @@ bool Core::cancel(const std::string& id, std::string* error, const std::string& 
 }
 
 bool Core::hold(const std::string& id, std::string* error) {
-    std::lock_guard<std::mutex> g(mu_);
+    StoreTurn g(*this, Turn::operate);
     auto m = store_.get(id);
     if (!m || m->direction != "out") return refuse(error, "no message " + id + " of ours");
     if (m->state != "queued") return refuse(error, id + " is " + m->state + "; only queued traffic can be held");
@@ -44,13 +44,13 @@ bool Core::hold(const std::string& id, std::string* error) {
 }
 
 void Core::put_part_ask(const Store::PartAsk& a) {
-    std::lock_guard<std::mutex> g(mu_);
+    StoreTurn g(*this, Turn::operate);
     store_.put_part_ask(a);
 }
 
 void Core::set_part_ask(const std::string& request_id, int part, const std::string& state, const std::string& sent_id,
                         int64_t at) {
-    std::lock_guard<std::mutex> g(mu_);
+    StoreTurn g(*this, Turn::operate);
     store_.set_part_ask(request_id, part, state, sent_id, at);
 }
 
@@ -83,7 +83,7 @@ void Core::release_due_parts() {
 }
 
 bool Core::release(const std::string& id, std::string* error) {
-    std::lock_guard<std::mutex> g(mu_);
+    StoreTurn g(*this, Turn::operate);
     auto m = store_.get(id);
     if (!m || m->direction != "out") return refuse(error, "no message " + id + " of ours");
     if (m->state != "held") return refuse(error, id + " is " + m->state + ", not held");
@@ -126,7 +126,7 @@ std::string utc_text(int64_t t) {
 }  // namespace
 
 bool Core::requeue(const std::string& id, std::string* error) {
-    std::lock_guard<std::mutex> g(mu_);
+    StoreTurn g(*this, Turn::operate);
     auto m = store_.get(id);
     if (!m || m->direction != "out") return refuse(error, "no message " + id + " of ours");
     // The next hop receipted this transmission, so do not send the copy again.
@@ -163,7 +163,7 @@ std::string Core::link_format_locked(const std::string& station) {
 }
 
 bool Core::set_link_format(const std::string& station, const std::string& format, std::string* error) {
-    std::lock_guard<std::mutex> g(mu_);
+    StoreTurn g(*this, Turn::operate);
     const auto key = link_format_key(station);
     if (is_broadcast(station) || !valid_station(key) || is_broadcast(key))
         return refuse(error, "give one station, not ALL");
@@ -197,7 +197,11 @@ void Core::heard(const std::string& who, const std::set<std::string>& nacked) {
         const std::string ch = tuner_ ? tuner_->current_channel() : std::string();
         std::string svc = call_service(src);
         if (svc.empty()) svc = rx_service_;
-        if (!sis_link()) ops_->heard(src, ch, svc);
+        if (!sis_link())
+            after_commit([ops = ops_, src, ch, svc] {
+                ops->heard(src, ch, svc);
+                return Lines();
+            });
         // Ask 30: with book-auto-add-heard on, a station heard that the book
         // doesn't know goes in it, in the service of the channel it was heard on.
         if (settings::value("book-auto-add-heard") == "yes" && !ops_->book_find(src) && !rx_service_.empty()) {
@@ -207,8 +211,12 @@ void Core::heard(const std::string& who, const std::set<std::string>& nacked) {
             e.call = src;
             e.source = "heard";
             e.world = rx_service_;
-            std::string err;
-            if (ops_->book_put(e, &err)) log("", "heard " + src + ": added to the book");
+            after_commit([ops = ops_, e, src] {
+                std::string err;
+                Lines lines;
+                if (ops->book_put(e, &err)) lines.emplace_back("", "heard " + src + ": added to the book");
+                return lines;
+            });
         }
     }
     // Traffic that went unanswered goes again now the station is on frequency.

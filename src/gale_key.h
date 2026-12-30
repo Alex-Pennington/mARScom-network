@@ -65,6 +65,9 @@ constexpr double kBusyInlineS = 3.0;       // the request waits this long for it
 constexpr double kGrantMarginS = 1.0;      // a grant is not asked again this close to its token's end
 constexpr double kRevokeBusyShowS = 30.0;  // a revoke refused this long is shown
 
+// The refusal of a y whose question began before EMCON was switched on.
+constexpr const char* kEmconSince = "EMCON was switched on after this question; ask again";
+
 // One reply from the controller.
 struct GaleKeyReply {
     bool reached = false;   // the controller took the whole request line
@@ -383,6 +386,9 @@ public:
         std::string follow_on;  // optional traffic role bound to an ALE call's y
         std::string amd;  // Expanded-64 text shown to the operator, empty when omitted
         bool ale_lqa_poll = false;
+        // emcon_period() when the question began. A step's or an ALE call's is
+        // set by the caller, before it looks at EMCON and asks the controller.
+        uint64_t emcon = 0;
     };
 
     // What the kiosk is given for its y dialog.
@@ -416,7 +422,8 @@ public:
     // controller link: no gale-key token, h.token empty. h.service,
     // item.to and item.channel are the caller's. Bound to this thread's
     // connection, for kGaleKeyTokenS; an older ALE call held on the same
-    // connection is dropped. Returns the prepare_id ("AC-...") and *expires_s.
+    // connection is dropped. Returns the prepare_id ("AC-...") and *expires_s;
+    // "" and nothing held when EMCON was ordered since h.emcon.
     std::string hold_ale_call(Held h, int* expires_s);
     // take for an ALE call's y (ale_call_confirm): the same rules as take
     // (0.5 s, its connection, its life), only for kind ale_call.
@@ -430,13 +437,45 @@ public:
     using Unanswered = std::function<void(const KeyItem& item, const std::string& why)>;
     void set_unanswered(Unanswered f);
 
+    // ---- EMCON and the y dialogs. A y answers a question asked since the last
+    // EMCON; an older one never keys.
+    //
+    // The count of EMCON orders: read it where a question begins.
+    uint64_t emcon_period();
+    // EMCON was ordered: every held token that can lead to a transmission is
+    // dropped (air, standing, ALE call, the steps bench, first_on_air and
+    // ale_answer) and no question begun before now is held or sent. Memory
+    // only: it waits for neither the disk nor the controller.
+    void drop_for_emcon();
+    bool emcon_since(uint64_t period);
+    // prepare_id was dropped by drop_for_emcon (its life not yet over).
+    bool dropped_for_emcon(const std::string& prepare_id);
+    // A confirmed request on its way to the controller, from the question of
+    // `period`. ok() false: EMCON was ordered since, send nothing. While one
+    // that is ok() lives, sending() is true and EMCON is not released, so no
+    // request begun before an EMCON is still going out after its release.
+    class Sending {
+    public:
+        Sending(GaleKey& k, uint64_t period);
+        ~Sending();
+        Sending(const Sending&) = delete;
+        Sending& operator=(const Sending&) = delete;
+        bool ok() const { return ok_; }
+
+    private:
+        GaleKey& k_;
+        bool ok_ = false;
+    };
+    bool sending();
+
     // The station's steps (docs/api.md, "Steps"; Network management). The
     // core holds the step's token as a y dialog's: bound to this thread's
     // connection, at most kGaleKeyTokenS, counted from sent_at (this object's
     // clock, read with now() before the prepare was sent) so it never
     // outlives the controller's. h.kind, step, service, item.channel, phrase
     // and token are the caller's; an older token of the same step is dropped.
-    // Returns the prepare_id ("SP-...") and *expires_s.
+    // Returns the prepare_id ("SP-...") and *expires_s; "" and nothing held
+    // when the step keys (or grants ale) and EMCON was ordered since h.emcon.
     std::string hold_step(Held h, double sent_at, double life_s, int* expires_s);
     double now();
     enum class StepDrop { dropped, none, other_connection };
@@ -614,8 +653,9 @@ private:
     GaleKeyReply ask(const std::string& request);
     // Through around_. sha256: link = controller, the operator's y; the frame's
     // sha256 the y was given for ("" for an automatic send, which has no y).
+    // period: the y's emcon_period(); nullptr for a standing key.
     GaleKeyReply send_key(const KeyItem& it, const std::string& request, const std::string& sha256 = "",
-                          const std::string& standing = "");
+                          const std::string& standing = "", const uint64_t* period = nullptr);
     // {"cmd":CMD,"message":{"wav":ABS},"control":{to, service, channel, kind, control, final, EXTRA}}.
     // extra: members for `control`, as JSON text "\"k\":v,..." ("" none).
     std::string air_request(const char* cmd, const KeyItem& it, const std::string& control,
@@ -635,6 +675,9 @@ private:
         GaleKey& k;
         ~TellGone() { k.tell_gone(); }
     };
+    uint64_t emcon_period_ = 0;                    // guarded by mu_
+    int sending_ = 0;                              // Sending alive and ok()
+    std::map<std::string, double> emcon_dropped_;  // prepare_id -> its token's end
     Unanswered unanswered_;
     std::vector<std::pair<KeyItem, std::string>> gone_;
     void note(const std::string& msg_id, const std::string& text);
@@ -644,7 +687,8 @@ private:
     Prepared prepare_sis(const KeyItem& it);
     // Reads the frame once and submits those bytes. With sha256 given (the
     // y's), bytes of another sha256 are not submitted.
-    GaleKeyReply submit_sis(const KeyItem& it, const std::string& standing, const std::string& sha256);
+    GaleKeyReply submit_sis(const KeyItem& it, const std::string& standing, const std::string& sha256,
+                            const uint64_t* period);
     // True while the controller's status.linked says ARQ for service's link to `to`.
     bool linked_arq(const std::string& service, const std::string& to);
     // late: the answer of a request that had ended unanswered. It settles that
@@ -750,7 +794,9 @@ private:
     void busy_pass();
     void busy_worker();
     // The effects of a grant's or revoke's answer, and its log line.
-    void granted(const Held& h, const GaleKeyReply& r, int busy);
+    // False when the controller granted a y from before an EMCON: not on here,
+    // and the caller revokes it.
+    bool granted(const Held& h, const GaleKeyReply& r, int busy);
     void revoked(const std::string& mode, const std::string& why, const GaleKeyReply& r, int busy);
 };
 

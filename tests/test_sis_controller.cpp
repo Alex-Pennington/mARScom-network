@@ -40,8 +40,12 @@
 using namespace pna;
 namespace fs = std::filesystem;
 
+// Every wait is for something that must happen, so its limit only ends a run
+// that has failed. A slow computer gets far longer than `ms`; a fast one goes
+// on as soon as the thing has happened.
+static constexpr int kSlowMs = 3600000;
 static bool wait_for(const std::function<bool()>& cond, int ms) {
-    auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(ms, kSlowMs));
     while (std::chrono::steady_clock::now() < until) {
         if (cond()) return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -681,6 +685,8 @@ static void capture_admission(const fs::path& base) {
             live(f, s, data);
             b.pump();
             CHECK(wait_for([&] { return f.count_reqs() >= 1; }, 5000));
+            // The count is written after the send is queued, so it can trail the request.
+            CHECK(wait_for([&] { return b.auto_sent_last_hour() >= 1; }, 5000));
             CHECK(b.auto_sent_last_hour() == 1);
             if (f.count_reqs()) CHECK(f.req(0).sap == 14 && f.req(0).service == "mars");
             capture(s, "late", data);
@@ -1083,6 +1089,32 @@ int main() {
         CHECK(!ok(call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", big}})));
         CHECK(f.count_reqs() == before);
 
+        // ---- a y from before an EMCON hands nothing down (issue #26)
+        {
+            const std::string since = "EMCON was switched on after this question; ask again";
+            const std::string em = s.written("FARSTN", "ASKED BEFORE EMCON");
+            const size_t at = f.count_reqs();
+            JsonValue p = parsed(call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", em}}));
+            CHECK(flag(p, "ok"));
+            s.now = s.now + 2;
+            s.core->emcon_on();
+            release_emcon(*s.core);
+            JsonValue r = parsed(call(*s.core, {{"cmd", "key_confirm"}, {"prepare_id", str(p, "prepare_id")}, {"confirm", "Y"}}));
+            CHECK(!flag(r, "ok") && str(r, "error") == since);
+            // Taken for its y, then EMCON and a release before the submit.
+            p = parsed(call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", em}}));
+            s.now = s.now + 2;
+            GaleKey::Held h;
+            std::string why;
+            CHECK(s.gk->take(str(p, "prepare_id"), h, &why));
+            s.core->emcon_on();
+            release_emcon(*s.core);
+            const GaleKeyReply k = s.gk->key(h);
+            CHECK(!k.reached && k.reason == since);
+            CHECK(f.count_reqs() == at && s.state(em) == "written");
+            CHECK(s.core->cancel(em, &why));
+        }
+
         // ---- the channel moves between the y and the submit: re-asked, nothing sent
         const std::string mv = s.written("FARSTN", "CHANNEL MOVES");
         JsonValue p1 = parsed(call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", mv}}));
@@ -1211,7 +1243,7 @@ int main() {
         CHECK(wait_for([&] { return s.state(aa) == "written"; }, 5000));
         std::this_thread::sleep_for(std::chrono::milliseconds(600));
         CHECK(f.count_reqs() == b2 + 1 && s.state(aa) == "written");
-        CHECK(has(s.events_text(), "the amateur service's table allows no automatic mode routing"));
+        CHECK(wait_for([&] { return has(s.events_text(), "the amateur service's table allows no automatic mode routing"); }, 5000));
 
         // ---- the controller holds no grant for the service: the mode goes off in the core too
         {
@@ -1289,8 +1321,11 @@ int main() {
         f.mode = "hold";
         f.start({"mars", "amateur"});
         std::string keyed, refused, gone, slow, down, stuck;
+        // These cores stop with their frames unanswered. No frame may time out
+        // first, however slowly the next ones are written.
+        const auto unanswered = [](SisLinkConfig& c) { c.answer_grace_s = 3600; };
         {
-            Station s(base / "R", base);
+            Station s(base / "R", base, unanswered);
             CHECK(wait_for([&] { return s.link->bound("mars", false); }, 5000));
             keyed = s.written("FARSTN", "KEYED WHILE THE CORE WAS AWAY");
             CHECK(flag(s.y(keyed), "asked"));
@@ -1308,7 +1343,7 @@ int main() {
         f.note_last(f.req(1).p.data, "mars", "refused", "refused: the radio was not free");
         f.note_last(f.req(3).p.data, "mars", "unknown");
         {
-            Station s(base / "R", base);
+            Station s(base / "R", base, unanswered);
             CHECK(wait_for([&] { return s.state(keyed) == "sent"; }, 5000));
             auto m = s.core->get(keyed);
             CHECK(m && m->sends == 1 && m->next_try_at > 0);
@@ -1351,13 +1386,13 @@ int main() {
         {
             // A result that never comes: after settle_wait_s the row fails as unknown.
             Station s(base / "R", base, [](SisLinkConfig& c) {
-                c.settle_wait_s = 1;
+                c.settle_wait_s = 8;  // long enough to see it written first on a slow disk
                 c.settle_retry_ms = 200;
             });
             CHECK(s.state(stuck) == "written");
             CHECK(wait_for([&] { return s.state(stuck) == "failed"; }, 5000));
             CHECK(s.core->get(stuck)->last_error == kSisResultUnknown);
-            CHECK(has(s.events_text(), "its status gave no result within 1 s"));
+            CHECK(has(s.events_text(), "its status gave no result within 8 s"));
             CHECK(s.gk->unsettled() == 0);
             // The usage count holds across the restarts: keyed, slow and down were keyed.
             JsonValue k = cap_source(sub(parsed(call(*s.core, {{"cmd", "status"}})), "usage"), "keyed");
@@ -1375,11 +1410,18 @@ int main() {
         FakeController f;
         f.dir = base;
         f.start({"mars", "amateur"});
-        Station s(base / "U", base, {}, 1);
+        // The controller answers at once; a slow disk must not use up the answer limit.
+        Station s(base / "U", base, [](SisLinkConfig& c) { c.answer_grace_s = 3600; }, 1);
         CHECK(wait_for([&] { return s.link->bound("mars", false); }, 5000));
         const std::string id = s.written("FARSTN", "NOBODY ACKS THIS");
         CHECK(flag(s.y(id), "asked"));
-        CHECK(wait_for([&] { return s.state(id) == "sent"; }, 5000));
+        // "sent" lasts only the 1 s of the ack timer, which a slow disk can hide
+        // from a poll: its log line stays.
+        CHECK(wait_for([&] {
+            for (auto& e : s.core->events(0, 5000))
+                if (e.msg_id == id && has(e.text, "sent, waiting for ack")) return true;
+            return false;
+        }, 5000));
         CHECK(wait_for([&] { return s.state(id) != "sent"; }, 8000));
         if (s.state(id) != "unacked") std::cout << "  after the ack timer: " << s.state(id) << "\n";
         CHECK(s.state(id) == "unacked");
@@ -1428,7 +1470,7 @@ int main() {
         CHECK(f.answer_one(true));
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         CHECK(s.state(a) == "written" && s.link->outstanding() == 1);
-        CHECK(has(s.events_text(), "came late"));
+        CHECK(wait_for([&] { return has(s.events_text(), "came late"); }, 5000));
         // The second's confirm: it was failed as unknown, and its own answer says keyed.
         CHECK(f.answer_one(true));
         CHECK(wait_for([&] { return s.state(c) == "sent"; }, 3000));

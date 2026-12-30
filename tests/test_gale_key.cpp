@@ -47,8 +47,12 @@ namespace fs = std::filesystem;
 
 static const std::string kSrc = PNA_SOURCE_DIR;
 
+// Every wait is for something that must happen, so its limit only ends a run
+// that has failed. A slow computer gets far longer than `ms`; a fast one goes
+// on as soon as the thing has happened.
+static constexpr int kSlowMs = 3600000;
 static bool wait_for(const std::function<bool()>& cond, int ms) {
-    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(ms, kSlowMs));
     while (std::chrono::steady_clock::now() < end) {
         if (cond()) return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
@@ -81,6 +85,7 @@ struct FakeController {
     std::string refuse_key;        // when set, a key is not accepted, with this reason
     bool no_accepted_field = false;  // a key's ok reply without "accepted"
     std::atomic<int> key_ms{0};    // how long a key lasts before its result file comes
+    std::atomic<bool> hold_result{false};  // ... and it does not come while this is set
     std::string radio, radio_service = "mars";  // where status says the radio is ("" none)
     std::mutex mu;
     std::vector<JsonValue> got;              // every request, in order
@@ -157,7 +162,11 @@ struct FakeController {
         fs::rename(tmp, outbox / (stem + ".key.json"));
     }
 
+    // Run as a request arrives, before it is answered; set while nothing is asked.
+    std::function<void(const std::string& cmd)> on_cmd;
+
     std::string answer(const JsonValue& req) {
+        if (on_cmd) on_cmd(str(req, "cmd"));
         std::lock_guard<std::mutex> g(mu);
         got.push_back(req);
         const std::string cmd = str(req, "cmd");
@@ -210,6 +219,7 @@ struct FakeController {
             const int ms = key_ms.load();
             keys.emplace_back([this, wav, good, why, ms] {
                 if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+                while (hold_result && run) std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 result(wav, good, why);
             });
             if (no_accepted_field) return R"({"ok":true,"send":"K-)" + std::to_string(++n) + R"("})";
@@ -424,6 +434,154 @@ int main() {
         CHECK(!s.core->release_emcon(before, &now) && s.core->emcon());
         CHECK(now.automatic.size() == 1 && now.automatic[0].mode == "ale" && now.automatic[0].source == "grant" &&
               now.automatic[0].service == "mars");
+        f.stop();
+    }
+
+    // ---- a y to a question from before an EMCON never keys (issue #26) ----
+    {
+        FakeController f;
+        f.sock = sock;
+        Station s(base / "emcon-y", "NCS-E", sock, nullptr, 10000);
+        f.outbox = s.gc.outbox_dir;
+        f.start();
+        s.set_channel(f, "P1");
+        const std::string since = "EMCON was switched on after this question; ask again";
+        CHECK(s.gk->emcon_period() > 0);  // new API: the start orders it too
+        auto prepare_id = [&](const std::vector<std::pair<std::string, std::string>>& req) {
+            const std::string id = str(parsed(call(*s.core, req)), "prepare_id");
+            CHECK(!id.empty());
+            s.now = s.now + 2;
+            return id;
+        };
+        auto yes = [&](const std::string& id) {
+            return call(*s.core, {{"cmd", "key_confirm"}, {"prepare_id", id}, {"confirm", "Y"}});
+        };
+        auto refused = [&](const std::string& rep) { return !ok(rep) && has(str(parsed(rep), "error"), since); };
+
+        // A message: the y after the release, and the y during EMCON.
+        const std::string m = s.written("FARSTN", "ASKED BEFORE EMCON");
+        std::string id = prepare_id({{"cmd", "key_prepare"}, {"msg_id", m}});
+        s.core->emcon_on();
+        release_emcon(*s.core);
+        CHECK(refused(yes(id)) && f.count("key") == 0 && s.state(m) == "written");
+        id = prepare_id({{"cmd", "key_prepare"}, {"msg_id", m}});
+        s.core->emcon_on();
+        CHECK(refused(yes(id)) && f.count("key") == 0);
+        release_emcon(*s.core);
+
+        // A standing permission.
+        id = prepare_id({{"cmd", "standing_prepare"}, {"mode", "machine"}, {"service", "mars"}});
+        s.core->emcon_on();
+        release_emcon(*s.core);
+        CHECK(refused(yes(id)) && f.count("grant") == 0 && !s.gk->standing_on("machine"));
+
+        // The steps that key or grant, and an ALE call; a step that keys nothing stays.
+        auto step = [&](const std::string& name) {
+            GaleKey::Held h;
+            h.step = name;
+            h.token = "T";
+            h.emcon = s.gk->emcon_period();  // new API
+            int exp = 0;
+            return s.gk->hold_step(h, s.now.load(), 100, &exp);
+        };
+        for (const char* name : {"bench", "first_on_air", "ale_answer", "dummy_load"}) {
+            const std::string sid = step(name);
+            s.core->emcon_on();
+            release_emcon(*s.core);
+            s.now = s.now + 2;
+            GaleKey::Held h;
+            std::string why;
+            const bool taken = s.gk->take(sid, h, &why, true);
+            if (std::string(name) == "dummy_load") CHECK(taken);
+            else CHECK(!taken && why == since);
+        }
+        {
+            GaleKey::Held a;
+            a.service = "mars";
+            a.emcon = s.gk->emcon_period();  // new API
+            int exp = 0;
+            const std::string aid = s.gk->hold_ale_call(a, &exp);
+            s.core->emcon_on();
+            release_emcon(*s.core);
+            s.now = s.now + 2;
+            GaleKey::Held h;
+            std::string why;
+            CHECK(!s.gk->take_ale_call(aid, h, &why) && why == since);
+            // A question begun before the EMCON is not held after it.
+            CHECK(s.gk->hold_ale_call(a, &exp).empty());  // new API
+        }
+
+        // An order while EMCON is on already also drops what is held.
+        s.core->emcon_on();
+        const std::string during = step("bench");
+        s.core->emcon_on();
+        CHECK(s.gk->held() == 0 && s.gk->dropped_for_emcon(during));  // new API
+        release_emcon(*s.core);
+
+        // Race: taken for its y, then EMCON and a release before the send.
+        {
+            id = prepare_id({{"cmd", "key_prepare"}, {"msg_id", m}});
+            GaleKey::Held h;
+            std::string why;
+            CHECK(s.gk->take(id, h, &why));
+            s.core->emcon_on();
+            release_emcon(*s.core);
+            const GaleKeyReply r = s.gk->key(h);
+            CHECK(!r.reached && r.reason == since && f.count("key") == 0);
+            id = prepare_id({{"cmd", "standing_prepare"}, {"mode", "machine"}, {"service", "mars"}});
+            CHECK(s.gk->take(id, h, &why));
+            s.core->emcon_on();
+            release_emcon(*s.core);
+            const GaleKeyReply g = s.gk->grant(h);
+            CHECK(!g.ok && f.count("grant") == 0 && !s.gk->standing_on("machine"));
+        }
+
+        // Race: EMCON while the controller prepares: no question comes of it.
+        for (const std::string cmd : {"key_prepare", "standing_prepare"}) {
+            f.on_cmd = [&](const std::string& c) {
+                if (c == "prepare") s.gk->drop_for_emcon();  // new API
+            };
+            const std::string rep = call(*s.core, {{"cmd", cmd}, {"msg_id", m}, {"mode", "machine"}, {"service", "mars"}});
+            CHECK(refused(rep) && s.gk->held() == 0);
+            f.on_cmd = nullptr;
+        }
+
+        // Race: EMCON while the grant is at the controller: not on, and revoked.
+        {
+            id = prepare_id({{"cmd", "standing_prepare"}, {"mode", "machine"}, {"service", "mars"}});
+            f.on_cmd = [&](const std::string& c) {
+                if (c == "grant") s.gk->drop_for_emcon();  // new API
+            };
+            const int revokes = f.count("revoke");
+            CHECK(refused(yes(id)) && !s.gk->standing_on("machine"));
+            f.on_cmd = nullptr;
+            CHECK(f.count("revoke") == revokes + 1 && str(*f.last("revoke"), "mode") == "machine");
+        }
+
+        // Race: EMCON while the key is at the controller. EMCON is on at once,
+        // and is not released until that request has its answer.
+        {
+            id = prepare_id({{"cmd", "key_prepare"}, {"msg_id", m}});
+            std::atomic<bool> at_key{false}, go{false};
+            f.on_cmd = [&](const std::string& c) {
+                if (c != "key") return;
+                at_key = true;
+                wait_for([&] { return go.load(); }, 8000);
+            };
+            std::thread y([&] { yes(id); });
+            CHECK(wait_for([&] { return at_key.load(); }, 5000));
+            std::thread order([&] { s.core->emcon_on(); });
+            CHECK(wait_for([&] { return s.core->emcon(); }, 5000));
+            EmconAsk now;
+            const EmconAsk ask = s.core->emcon_ask();
+            CHECK(!s.core->release_emcon(ask.prepare_id, &now) && s.core->emcon() && now.on);
+            go = true;
+            y.join();
+            order.join();
+            f.on_cmd = nullptr;
+            release_emcon(*s.core);
+            CHECK(!s.core->emcon());
+        }
         f.stop();
     }
 
@@ -1029,6 +1187,7 @@ int main() {
         FakeController f;
         f.sock = sock;
         f.key_ms = 1500;  // a key longer than the core's timeout below
+        f.hold_result = true;
         Station s(base / "K", "KKK", sock, nullptr, 500);
         f.outbox = s.gc.outbox_dir;
         f.start();
@@ -1049,6 +1208,7 @@ int main() {
         CHECK(s.state(id) == "written");
         std::this_thread::sleep_for(std::chrono::milliseconds(600));
         CHECK(s.state(id) == "written");
+        f.hold_result = false;
         CHECK(wait_for([&] { return s.state(id) == "sent"; }, 5000));
 
         // Not accepted: no result file will come, so the burst may be prepared again.
@@ -1373,6 +1533,13 @@ int main() {
             CHECK(wait_for([&] { return has(s.events_text(), "ack to FARSTN written to the outbox as") &&
                                         s.core->get("FARSTN-8").has_value(); },
                            10000));
+            // Earlier ACKs wrote the same words: wait for this one's own refusal.
+            CHECK(wait_for([&] {
+                for (auto& e : s.core->events(0, 5000))
+                    if (e.msg_id == "FARSTN-8" && has(e.text, "crossing: a mars message on an amateur channel (AMX)"))
+                        return true;
+                return false;
+            }, 10000));
             std::this_thread::sleep_for(std::chrono::milliseconds(800));
             CHECK(f.count("key") == 4);
             CHECK(has(s.events_text(), "crossing: a mars message on an amateur channel (AMX)"));
@@ -1389,7 +1556,7 @@ int main() {
         CHECK(grant("machine"));
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         CHECK(f.count("key") == 4);
-        CHECK(has(s.events_text(), "TEST-HAM4 is a station of the amateur service"));
+        CHECK(wait_for([&] { return has(s.events_text(), "TEST-HAM4 is a station of the amateur service"); }, 10000));
         // A burst that will never be keyed is not held: answers_written goes back.
         CHECK(wait_for([&] { return s.core->answer_bursts() == before; }, 3000));
     }
@@ -1526,6 +1693,7 @@ int main() {
         Station s(base / "H", "HHH", sock);
         f.outbox = s.gc.outbox_dir;
         f.key_ms = 1500;  // accepted at once; the result file comes 1.5 s later
+        f.hold_result = true;  // and not before the refusals below are seen
         f.start();
         s.set_channel(f, "P1");
         {
@@ -1546,12 +1714,14 @@ int main() {
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         CHECK(s.state(id) == "written" && f.count("key") == 1);
         // The result comes back sent: nothing to requeue.
+        f.hold_result = false;
         CHECK(wait_for([&] { return s.state(id) == "sent"; }, 5000));
         CHECK(f.count("key") == 1);
 
         // Cancel is the operator's way out: allowed while handed down, and the log says
         // the controller had it. It cannot stop the key; a requeue of it is deliberate.
         f.key_ms = 800;
+        f.hold_result = true;  // still handed down when it is cancelled
         const std::string idc = s.written("FARSTN", "CANCELLED WHILE HANDED DOWN");
         const std::string pc = str(parsed(call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", idc}})), "prepare_id");
         s.now = s.now + 2;
@@ -1560,6 +1730,7 @@ int main() {
         CHECK(ok(call(*s.core, {{"cmd", "cancel"}, {"id", idc}})) && s.state(idc) == "cancelled");
         CHECK(has(s.events_text(), "handed to the station controller"));
         f.key_ms = 1500;
+        f.hold_result = false;
 
         // The controller refuses it (the token was spent): failed, and now requeue works.
         const std::string id2 = s.written("FARSTN", "REFUSED THEN REQUEUED");
@@ -1570,9 +1741,11 @@ int main() {
         }
         s.now = s.now + 2;
         const int keys_before = f.count("key");
+        f.hold_result = true;
         CHECK(ok(call(*s.core, {{"cmd", "key_confirm"}, {"prepare_id", p2}, {"confirm", "Y"}})));
         CHECK(!ok(call(*s.core, {{"cmd", "requeue"}, {"id", id2}})));
         CHECK(f.count("key") == keys_before + 1);
+        f.hold_result = false;
         CHECK(wait_for([&] { return s.state(id2) == "failed"; }, 5000));
         CHECK(f.count("key") == keys_before + 1);
         CHECK(ok(call(*s.core, {{"cmd", "requeue"}, {"id", id2}})));

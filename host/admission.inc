@@ -1,4 +1,5 @@
 void Core::start() {
+    stopping_ = false;
     {
         std::lock_guard<std::mutex> g(mu_);
         int n = store_.requeue_interrupted();
@@ -6,6 +7,7 @@ void Core::start() {
         log("", "station " + cfg_.station + " starting on " + modem_->describe());
         // Each start of the program is in EMCON, before any thread can send.
         emcon_.by_start();
+        if (gk_) gk_->drop_for_emcon();
         store_.set_flag("emcon", true);
         log("", "EMCON is on because the station started again: nothing is sent until the operator releases it");
         // link = controller: a row written and asked was handed down by a core
@@ -24,8 +26,18 @@ void Core::start() {
     // one: they go off with the start's EMCON, before any thread can send.
     if (gk_) guarded("revoke at the start", [this] { gk_->revoke("all", "the station started again"); });
     ModemDriver::Callbacks cb;
-    cb.on_rx = [this](const std::string& b) { guarded("receive", [&] { handle_rx(b); }); };
-    cb.on_decode = [this](const ModemDecode& d) { guarded("decode", [&] { decode_in(d); }); };
+    cb.on_rx = [this](const std::string& b) {
+        t_modem_tells = modem_->gives_again();
+        if (!guarded("receive", [&] { handle_rx(b); })) rx_lost_ = true;
+        t_modem_tells = t_again = false;
+    };
+    cb.on_decode = [this](const ModemDecode& d) {
+        t_modem_tells = modem_->gives_again();
+        t_again = d.again;
+        if (!guarded("decode", [&] { decode_in(d); })) rx_lost_ = true;
+        t_modem_tells = false;
+    };
+    cb.stored = [this] { return !rx_lost_.exchange(false); };
     cb.on_tx_done = [this](bool ok, const std::string& e) { guarded("send done", [&] { handle_tx_done(ok, e); }); };
     cb.on_tx_written = [this](const std::string& burst) {
         std::lock_guard<std::mutex> g(mu_);
@@ -44,6 +56,7 @@ void Core::start() {
 }
 
 void Core::stop() {
+    stopping_ = true;  // ends every wait for the store, before the threads are joined
     if (gk_) gk_->halt();
     if (!running_.exchange(false)) return;
     if (cfg_.instant_loopback) {
@@ -134,7 +147,7 @@ std::string Core::admit(const std::string& to, char prec, const std::string& bod
     m.state = held ? "held" : "queued";
     const auto event = without_dial_tags(std::string(held ? "held " : "queued ") + prec_name(prec) +
         " for " + to + " (" + shown_service(m.world) + (m.channel.empty() ? std::string() : ", channel " + m.channel) + ")");
-    std::lock_guard<std::mutex> g(mu_);
+    StoreTurn g(*this, Turn::operate);
     if (!o.resend_of.empty()) {
         auto original = store_.get(o.resend_of);
         if (original && original->direction == "out" && original->world == m.world && original->body == m.body)
@@ -160,6 +173,7 @@ std::string Core::admit(const std::string& to, char prec, const std::string& bod
         if (m.body.empty()) return {};
         return fail("message is longer than " + std::to_string(kMaxBody) + " bytes");
     }
+    g.commit();  // stored before it is scheduled or told
     if (!held) wake_loopback_locked();
     if (log_fn_) log_fn_(m.id + ": " + event);
     return m.id;
