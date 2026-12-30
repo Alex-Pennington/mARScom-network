@@ -467,10 +467,41 @@ void committed_then_sent() {
     CHECK(wait_for([&] { return checked.load() > before; }));
 }
 
+// The operator is told: traffic that waits, and a write that failed.
+void operator_is_told() {
+    Station st("told");
+    const auto health = [&] { return ApiServer::handle(*st.core, "{\"cmd\":\"station_health\"}"); };
+    const auto says = [&](const std::string& what) { return health().find(what) != std::string::npos; };
+    CHECK(!says("message store"));
+    Lock lock(st.db);
+    std::thread t([&] { live(*st.modem); });
+    CHECK(wait_for([&] { return says("message store: traffic waits to be written"); }));
+    CHECK(says("\"state\":\"fault\""));
+    lock.release();
+    t.join();
+    CHECK(wait_for([&] { return !says("message store"); }));
+    CHECK(count_of(st.db, "SELECT COUNT(*) FROM events WHERE text LIKE 'message store: free again%'") >= 1);
+    // A write the store refuses for another reason than a lock.
+    sqlite3* db = nullptr;
+    sqlite3_open(st.db.c_str(), &db);
+    sqlite3_busy_timeout(db, 60000);
+    CHECK(sqlite3_exec(db, "CREATE TRIGGER refuse BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'refused'); END",
+                       nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(db);
+    ModemDecode d;
+    d.bytes = "A DECODE THE STORE REFUSES";
+    d.source = "test";
+    d.live = true;
+    st.modem->cb.on_decode(d);
+    const bool told = says("write(s) failed");
+    std::cout << "a failed write: " << (told ? "shown" : "NOT SHOWN") << "\n";
+    CHECK(told);
+}
+
 }  // namespace
 
 int main() {
-    for (auto* test : {emcon_under_a_lock, capture_under_a_lock, live_reception, send_done_and_ack, send_done_of_our_ack, line_and_command, nothing_waits_behind_traffic, committed_then_sent}) {
+    for (auto* test : {emcon_under_a_lock, capture_under_a_lock, live_reception, send_done_and_ack, send_done_of_our_ack, line_and_command, nothing_waits_behind_traffic, committed_then_sent, operator_is_told}) {
         try {
             test();
         } catch (const std::exception& e) {

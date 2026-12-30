@@ -262,6 +262,7 @@ public:
     std::vector<Store::Keyed> keyed_last_hour();
 
     CoreStatus status();
+    std::vector<std::string> store_problems() const override;
     // greybeard-ale's link state (see link_monitor.h). Set before start().
     void set_link_monitor(std::shared_ptr<LinkMonitor> m) { link_ = std::move(m); }
     LinkMonitor* link_monitor() const override { return link_.get(); }
@@ -512,6 +513,7 @@ private:
         Core& c;
         std::unique_lock<std::mutex> lock;
         bool open = false;
+        bool traffic = false;
         size_t acks = 0;   // acks_ and after_ at the start: a failed commit takes
         size_t after = 0;  // the later ones back
         int uncaught;
@@ -523,6 +525,8 @@ private:
     void after_commit(std::function<Lines()> f);
     void run_after();  // caller holds mu_, no turn open
     void say(const Lines& lines);  // caller holds mu_
+    std::atomic<int64_t> waiting_since_s_{0};  // steady clock: since when traffic waits; 0: none
+    std::atomic<int> store_failed_{0};         // writes given up or refused since the start
     std::vector<std::function<Lines()>> after_;
     bool in_turn_ = false;
     std::atomic<bool> stopping_{false};
