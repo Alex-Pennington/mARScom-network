@@ -77,3 +77,34 @@ Refs #4. Verification is incomplete: read "Not run" before merging.
   - A command of several writes can end part done, as before.
   - gale-term waits 1 s for a reply, less than the 3 s of an operator's command.
 - Next: merge `fix/emcon-held-c9` first or with this branch. No issue filed.
+
+## 2026-12-30
+
+Session `slow-tests-c9`, a worker of `tyr-marscom-orchestrator-1228-1336`.
+
+**What changed.** The core's tests pass on a slow computer. In `tests/`, every wait has a long
+upper limit (300 s, `test_parts` 600 s) and still ends as soon as the event happens.
+`test_gale_key` holds a fake key result until the checks of the handed-down state are done, and
+waits for the crossing refusal of the ACK it tests. `test_sis_controller` waits for the trace of
+a transient state and for the count that follows a send, and its restart sections do not let the
+test's short SIS limits run out. In `mARScom-apps`, on a branch of the same name,
+`test_emcon` takes two free ports and fails a check, not the process, on a reply without a count;
+`appliance/src/main.cpp` `log_line` uses `gmtime_r`.
+
+**Verified** on Munin in an isolated user unit, Release build of the candidate 8 pins with the two
+branches. Slowness: `CPUQuota=30%` (10% for `test_gale_key`), or `SLOW_MS=200` through an
+`LD_PRELOAD` delay of `fsync` and `fdatasync`.
+
+- `ctest --output-on-failure`, normal speed: 82 of 82, 459 s.
+- The same under `CPUQuota=30%`: 82 of 82, 1257 s.
+- Both full runs precede the last two commits of `tests/test_sis_controller.cpp`. That test on the
+  final tree: normal speed, pass; `CPUQuota=30%`, pass; `SLOW_MS=200`, 5 of 5.
+- Old code fails and new code passes, five runs each: `test_parts`, `test_gale_key`,
+  `test_rx_service_link`, `test_sis_controller`.
+
+**What is next.**
+
+- mARScom-network #27: a database lock longer than 2 s loses data. `test_core` fails under an
+  `fsync` spike of 4.6 s on every seventh call for this reason only, and stays as it is.
+- `std::gmtime` in `src/greybeard_modem.cpp` and `std::strerror` in several files of the core
+  return shared buffers. Not changed, not filed: the coordinator has the list.
