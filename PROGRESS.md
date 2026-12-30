@@ -51,3 +51,22 @@ Refs #4. Verification is incomplete: read "Not run" before merging.
 - `roundtrip_start` and retransmit take `confirm=Y` with no question held in the core.
 - An ALE host with no message core does not revoke standing permissions on EMCON.
 - gale-web can list the new refusal text with its lost-question texts.
+
+## 2026-12-30: a database lock loses nothing (#27), worker `store-lock-c9`
+
+- Changed, here and in mARScom-apps branch `fix/store-lock-c9`, on top of `fix/emcon-held-c9`:
+  - EMCON on sends gale-key its revoke without a wait for the database, also on a repeated order.
+  - A capture counts as taken only once the store has it.
+  - No thread waits for another connection's lock while it holds the core's lock. Received and sent
+    traffic waits until the core stops. An operator's command gives up after 3 s with nothing done.
+    A key order and the loop try once. Log lines are kept and written later.
+  - `station_health` names traffic that waits, and a failed write, under `health.problems`.
+- Verified on Munin: candidate 8 assembled with these branches, `ctest --test-dir core-build -j 4`,
+  83 of 83 passed. `test_store_lock` against candidate 8 without them: 20 checks failed.
+- Not covered:
+  - A commit on a disk that stands still is still made under the core's lock.
+  - A live burst that still waits when the core stops is lost.
+  - Loose text held for its quiet time is in memory only.
+  - A command of several writes can end part done, as before.
+  - gale-term waits 1 s for a reply, less than the 3 s of an operator's command.
+- Next: merge `fix/emcon-held-c9` first or with this branch. No issue filed.
