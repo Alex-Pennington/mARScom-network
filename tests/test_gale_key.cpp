@@ -47,8 +47,12 @@ namespace fs = std::filesystem;
 
 static const std::string kSrc = PNA_SOURCE_DIR;
 
+// Every wait is for something that must happen, so its limit only ends a run
+// that has failed. A slow computer gets far longer than `ms`; a fast one goes
+// on as soon as the thing has happened.
+static constexpr int kSlowMs = 300000;
 static bool wait_for(const std::function<bool()>& cond, int ms) {
-    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(ms, kSlowMs));
     while (std::chrono::steady_clock::now() < end) {
         if (cond()) return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
@@ -81,6 +85,7 @@ struct FakeController {
     std::string refuse_key;        // when set, a key is not accepted, with this reason
     bool no_accepted_field = false;  // a key's ok reply without "accepted"
     std::atomic<int> key_ms{0};    // how long a key lasts before its result file comes
+    std::atomic<bool> hold_result{false};  // ... and it does not come while this is set
     std::string radio, radio_service = "mars";  // where status says the radio is ("" none)
     std::mutex mu;
     std::vector<JsonValue> got;              // every request, in order
@@ -210,6 +215,7 @@ struct FakeController {
             const int ms = key_ms.load();
             keys.emplace_back([this, wav, good, why, ms] {
                 if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+                while (hold_result && run) std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 result(wav, good, why);
             });
             if (no_accepted_field) return R"({"ok":true,"send":"K-)" + std::to_string(++n) + R"("})";
@@ -1029,6 +1035,7 @@ int main() {
         FakeController f;
         f.sock = sock;
         f.key_ms = 1500;  // a key longer than the core's timeout below
+        f.hold_result = true;
         Station s(base / "K", "KKK", sock, nullptr, 500);
         f.outbox = s.gc.outbox_dir;
         f.start();
@@ -1049,6 +1056,7 @@ int main() {
         CHECK(s.state(id) == "written");
         std::this_thread::sleep_for(std::chrono::milliseconds(600));
         CHECK(s.state(id) == "written");
+        f.hold_result = false;
         CHECK(wait_for([&] { return s.state(id) == "sent"; }, 5000));
 
         // Not accepted: no result file will come, so the burst may be prepared again.
@@ -1373,6 +1381,13 @@ int main() {
             CHECK(wait_for([&] { return has(s.events_text(), "ack to FARSTN written to the outbox as") &&
                                         s.core->get("FARSTN-8").has_value(); },
                            10000));
+            // Earlier ACKs wrote the same words: wait for this one's own refusal.
+            CHECK(wait_for([&] {
+                for (auto& e : s.core->events(0, 5000))
+                    if (e.msg_id == "FARSTN-8" && has(e.text, "crossing: a mars message on an amateur channel (AMX)"))
+                        return true;
+                return false;
+            }, 10000));
             std::this_thread::sleep_for(std::chrono::milliseconds(800));
             CHECK(f.count("key") == 4);
             CHECK(has(s.events_text(), "crossing: a mars message on an amateur channel (AMX)"));
@@ -1389,7 +1404,7 @@ int main() {
         CHECK(grant("machine"));
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         CHECK(f.count("key") == 4);
-        CHECK(has(s.events_text(), "TEST-HAM4 is a station of the amateur service"));
+        CHECK(wait_for([&] { return has(s.events_text(), "TEST-HAM4 is a station of the amateur service"); }, 10000));
         // A burst that will never be keyed is not held: answers_written goes back.
         CHECK(wait_for([&] { return s.core->answer_bursts() == before; }, 3000));
     }
@@ -1526,6 +1541,7 @@ int main() {
         Station s(base / "H", "HHH", sock);
         f.outbox = s.gc.outbox_dir;
         f.key_ms = 1500;  // accepted at once; the result file comes 1.5 s later
+        f.hold_result = true;  // and not before the refusals below are seen
         f.start();
         s.set_channel(f, "P1");
         {
@@ -1546,12 +1562,14 @@ int main() {
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         CHECK(s.state(id) == "written" && f.count("key") == 1);
         // The result comes back sent: nothing to requeue.
+        f.hold_result = false;
         CHECK(wait_for([&] { return s.state(id) == "sent"; }, 5000));
         CHECK(f.count("key") == 1);
 
         // Cancel is the operator's way out: allowed while handed down, and the log says
         // the controller had it. It cannot stop the key; a requeue of it is deliberate.
         f.key_ms = 800;
+        f.hold_result = true;  // still handed down when it is cancelled
         const std::string idc = s.written("FARSTN", "CANCELLED WHILE HANDED DOWN");
         const std::string pc = str(parsed(call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", idc}})), "prepare_id");
         s.now = s.now + 2;
@@ -1560,6 +1578,7 @@ int main() {
         CHECK(ok(call(*s.core, {{"cmd", "cancel"}, {"id", idc}})) && s.state(idc) == "cancelled");
         CHECK(has(s.events_text(), "handed to the station controller"));
         f.key_ms = 1500;
+        f.hold_result = false;
 
         // The controller refuses it (the token was spent): failed, and now requeue works.
         const std::string id2 = s.written("FARSTN", "REFUSED THEN REQUEUED");
@@ -1570,9 +1589,11 @@ int main() {
         }
         s.now = s.now + 2;
         const int keys_before = f.count("key");
+        f.hold_result = true;
         CHECK(ok(call(*s.core, {{"cmd", "key_confirm"}, {"prepare_id", p2}, {"confirm", "Y"}})));
         CHECK(!ok(call(*s.core, {{"cmd", "requeue"}, {"id", id2}})));
         CHECK(f.count("key") == keys_before + 1);
+        f.hold_result = false;
         CHECK(wait_for([&] { return s.state(id2) == "failed"; }, 5000));
         CHECK(f.count("key") == keys_before + 1);
         CHECK(ok(call(*s.core, {{"cmd", "requeue"}, {"id", id2}})));

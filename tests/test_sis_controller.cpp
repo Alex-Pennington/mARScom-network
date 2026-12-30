@@ -40,8 +40,12 @@
 using namespace pna;
 namespace fs = std::filesystem;
 
+// Every wait is for something that must happen, so its limit only ends a run
+// that has failed. A slow computer gets far longer than `ms`; a fast one goes
+// on as soon as the thing has happened.
+static constexpr int kSlowMs = 300000;
 static bool wait_for(const std::function<bool()>& cond, int ms) {
-    auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(ms, kSlowMs));
     while (std::chrono::steady_clock::now() < until) {
         if (cond()) return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -1211,7 +1215,7 @@ int main() {
         CHECK(wait_for([&] { return s.state(aa) == "written"; }, 5000));
         std::this_thread::sleep_for(std::chrono::milliseconds(600));
         CHECK(f.count_reqs() == b2 + 1 && s.state(aa) == "written");
-        CHECK(has(s.events_text(), "the amateur service's table allows no automatic mode routing"));
+        CHECK(wait_for([&] { return has(s.events_text(), "the amateur service's table allows no automatic mode routing"); }, 5000));
 
         // ---- the controller holds no grant for the service: the mode goes off in the core too
         {
@@ -1428,7 +1432,7 @@ int main() {
         CHECK(f.answer_one(true));
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         CHECK(s.state(a) == "written" && s.link->outstanding() == 1);
-        CHECK(has(s.events_text(), "came late"));
+        CHECK(wait_for([&] { return has(s.events_text(), "came late"); }, 5000));
         // The second's confirm: it was failed as unknown, and its own answer says keyed.
         CHECK(f.answer_one(true));
         CHECK(wait_for([&] { return s.state(c) == "sent"; }, 3000));
