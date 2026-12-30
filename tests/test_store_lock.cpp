@@ -830,13 +830,37 @@ void traffic_around_a_large_import() {
     core.stop();
 }
 
+// A link that gives bytes in pieces: a piece that completes nothing has nothing
+// to store and takes no turn, so it does not wait for the database (nor cost a
+// transaction each). The piece that completes the frame is stored.
+void a_piece_with_nothing_to_store() {
+    Station st("piece");
+    const std::string whole = encode(Frame{FrameType::Msg, "P-1", "B", "A", 'R', "IN TWO PIECES"});
+    const size_t half = whole.size() / 2;
+    std::atomic<bool> done{false};
+    std::thread t;
+    {
+        Lock lock(st.db);
+        t = std::thread([&] {
+            st.modem->cb.on_rx(whole.substr(0, half));
+            done = true;
+        });
+        CHECK(wait_for([&] { return done.load(); }, 20000));
+        std::cout << "a piece with nothing to store: " << (done ? "taken at once" : "WAITS") << "\n";
+    }
+    t.join();
+    st.modem->cb.on_rx(whole.substr(half));
+    CHECK(count_of(st.db, "SELECT COUNT(*) FROM messages WHERE id = 'P-1'") == 1);
+}
+
 }  // namespace
 
 int main() {
     for (auto* test : {emcon_under_a_lock, capture_under_a_lock, live_reception, send_done_and_ack, send_done_of_our_ack, line_and_command, nothing_waits_behind_traffic, committed_then_sent, operator_is_told, release_that_is_not_stored,
                        retry_interval, capture_never_stored,
                        book_writes_while_traffic_runs,
-                       traffic_around_a_large_import}) {
+                       traffic_around_a_large_import,
+                       a_piece_with_nothing_to_store}) {
         try {
             test();
         } catch (const std::exception& e) {

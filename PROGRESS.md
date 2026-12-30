@@ -68,6 +68,9 @@ Refs #4. Verification is incomplete: read "Not run" before merging.
     takes all three or none. Before, a turn that held the write lock read the book, a book write
     that held the book's lock waited for the write lock, and the write was refused after 2 s.
     What a turn defers (book entries, clear bytes) runs with no core lock held.
+  - A received piece that completes nothing takes the core's lock only, no transaction. A link
+    that gives bytes in pieces made about 4 million transactions in one `test_parts` run, and
+    the rally drain took 28 s where candidate 8 takes 16 s.
 - Verified on Munin: candidate 8 assembled with these branches, `ctest --test-dir core-build -j 4`,
   83 of 83 passed.
 - Not covered:
