@@ -910,9 +910,13 @@ int main() {
         const std::string w2 = s.written("FARSTN", "SERVICE CHANGES UNDER IT");
         {
             sqlite3* db = nullptr;
-            sqlite3_open((s.dir / "AAA.db").c_str(), &db);
-            sqlite3_exec(db, ("UPDATE messages SET world = 'amateur' WHERE id = '" + w2 + "'").c_str(), nullptr, nullptr,
-                         nullptr);
+            CHECK(sqlite3_open((s.dir / "AAA.db").c_str(), &db) == SQLITE_OK);
+            // The core writes this file too. Wait for its lock, and name a write
+            // that did not happen: the checks below would read the old service.
+            sqlite3_busy_timeout(db, kSlowMs);
+            CHECK(sqlite3_exec(db, ("UPDATE messages SET world = 'amateur' WHERE id = '" + w2 + "'").c_str(), nullptr,
+                               nullptr, nullptr) == SQLITE_OK);
+            CHECK(sqlite3_changes(db) == 1);
             sqlite3_close(db);
         }
         rep = call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", w2}});
