@@ -54,6 +54,10 @@ public:
         // refused (why says why). Called once per result, from the modem's
         // own thread, at any later time.
         std::function<void(const std::string& burst, bool keyed, const std::string& why)> on_key_result;
+        // False when something given to on_decode or on_rx since the last
+        // call was not stored: the modem then gives it again, and does not
+        // count it as taken. Optional.
+        std::function<bool()> stored;
     };
 
     virtual ~ModemDriver() = default;

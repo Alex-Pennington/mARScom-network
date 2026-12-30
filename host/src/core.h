@@ -493,6 +493,7 @@ private:
     // The EMCON flag and the log lines the store has not taken yet: written
     // only if that needs no wait. Caller holds mu_.
     void write_waiting();
+    std::atomic<bool> rx_lost_{false};  // the modem asks: ModemDriver::Callbacks::stored
     bool emcon_unwritten_ = false;
     std::deque<std::pair<std::string, std::string>> log_waiting_;  // msg id, text
     void log(const std::string& msg_id, const std::string& text);

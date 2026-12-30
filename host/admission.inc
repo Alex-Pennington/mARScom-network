@@ -25,8 +25,13 @@ void Core::start() {
     // one: they go off with the start's EMCON, before any thread can send.
     if (gk_) guarded("revoke at the start", [this] { gk_->revoke("all", "the station started again"); });
     ModemDriver::Callbacks cb;
-    cb.on_rx = [this](const std::string& b) { guarded("receive", [&] { handle_rx(b); }); };
-    cb.on_decode = [this](const ModemDecode& d) { guarded("decode", [&] { decode_in(d); }); };
+    cb.on_rx = [this](const std::string& b) {
+        if (!guarded("receive", [&] { handle_rx(b); })) rx_lost_ = true;
+    };
+    cb.on_decode = [this](const ModemDecode& d) {
+        if (!guarded("decode", [&] { decode_in(d); })) rx_lost_ = true;
+    };
+    cb.stored = [this] { return !rx_lost_.exchange(false); };
     cb.on_tx_done = [this](bool ok, const std::string& e) { guarded("send done", [&] { handle_tx_done(ok, e); }); };
     cb.on_tx_written = [this](const std::string& burst) {
         std::lock_guard<std::mutex> g(mu_);

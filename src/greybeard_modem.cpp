@@ -618,6 +618,8 @@ bool GreybeardModem::handle_listing(const std::string& key, const std::string& n
         if (cb_.on_decode) cb_.on_decode(p);
         if (cb_.on_rx) cb_.on_rx(p.bytes);
     }
+    // Not taken: the listing stays unseen and is read again.
+    if (!payloads.empty() && cb_.stored && !cb_.stored()) return false;
     if (listed == 0) event(name + " lists no payload files");
     return true;
 }

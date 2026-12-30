@@ -3,7 +3,10 @@
 // is: the lock is held until the test lets it go.
 #include "../src/api_server.h"
 #include "../src/core.h"
+#include "../src/frame.h"
 #include "../src/gale_key.h"
+#include "../src/greybeard_modem.h"
+#include "../src/sha256.h"
 #include "../src/ops.h"
 #include "check.h"
 #include "emcon_release.h"
@@ -18,6 +21,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <thread>
@@ -221,10 +225,63 @@ void emcon_under_a_lock() {
     fs::remove(sock);
 }
 
+// A capture read while the lock is held counts as taken only once the message
+// is stored, and is stored once, also after a restart.
+void capture_under_a_lock() {
+    const fs::path dir = work_dir("capture");
+    fs::create_directories(dir / "cap");
+    const std::string db = (dir / "A.db").string();
+    GreybeardConfig g;
+    g.mode = "600S";
+    g.captures_dir = (dir / "cap").string();
+    g.work_dir = (dir / "work").string();
+    g.outbox_dir = (dir / "out").string();
+    g.state_file = (dir / "seen.txt").string();
+    g.poll_ms = 50;
+    g.settle_ms = 100;
+    const std::string listing = "20990101T000000Z.modems.json";
+    const auto seen = [&] {
+        std::ifstream f(g.state_file);
+        for (std::string line; std::getline(f, line);)
+            if (line.find(listing) != std::string::npos) return true;
+        return false;
+    };
+    const auto rows = [&] { return count_of(db, "SELECT COUNT(*) FROM messages WHERE id = 'B-1'"); };
+    const auto decodes = [&] { return count_of(db, "SELECT COUNT(*) FROM messages WHERE id LIKE 'DEC-%'"); };
+    const std::string bytes = encode(Frame{FrameType::Msg, "B-1", "B", "A", 'R', "HELD BY A LOCK"});
+    CoreConfig cc{"A", db, 3, 1, true};
+    {
+        Core core(cc, std::make_unique<GreybeardModem>(g));
+        core.set_services(test_services());
+        core.start();
+        release_emcon(core);
+        Lock lock(db);
+        std::ofstream(dir / "cap" / "20990101T000000Z.m110a.0.bin", std::ios::binary) << bytes;
+        std::ofstream(dir / "cap" / listing)
+            << "{\"service\":\"mars\",\"files\":[{\"file\":\"20990101T000000Z.m110a.0.bin\",\"bytes\":" << bytes.size()
+            << ",\"sha256\":\"" << sha256_hex(bytes) << "\"}]}";
+        // Longer than the old limits: two statements of 2 s each.
+        nap(7000);
+        CHECK(!seen());
+        lock.release();
+        CHECK(wait_for([&] { return rows() == 1 && decodes() == 1; }));
+        CHECK(wait_for(seen));
+        core.stop();
+    }
+    Core again(cc, std::make_unique<GreybeardModem>(g));
+    again.set_services(test_services());
+    again.start();
+    nap(1000);
+    CHECK(rows() == 1);
+    CHECK(decodes() == 1);
+    again.stop();
+}
+
 }  // namespace
 
 int main() {
     emcon_under_a_lock();
+    capture_under_a_lock();
     fs::remove_all(fs::current_path() / ("store_lock." + std::to_string(::getpid())));
     return check::report("test_store_lock");
 }
