@@ -1293,8 +1293,11 @@ int main() {
         f.mode = "hold";
         f.start({"mars", "amateur"});
         std::string keyed, refused, gone, slow, down, stuck;
+        // These cores stop with their frames unanswered. No frame may time out
+        // first, however slowly the next ones are written.
+        const auto unanswered = [](SisLinkConfig& c) { c.answer_grace_s = 3600; };
         {
-            Station s(base / "R", base);
+            Station s(base / "R", base, unanswered);
             CHECK(wait_for([&] { return s.link->bound("mars", false); }, 5000));
             keyed = s.written("FARSTN", "KEYED WHILE THE CORE WAS AWAY");
             CHECK(flag(s.y(keyed), "asked"));
@@ -1312,7 +1315,7 @@ int main() {
         f.note_last(f.req(1).p.data, "mars", "refused", "refused: the radio was not free");
         f.note_last(f.req(3).p.data, "mars", "unknown");
         {
-            Station s(base / "R", base);
+            Station s(base / "R", base, unanswered);
             CHECK(wait_for([&] { return s.state(keyed) == "sent"; }, 5000));
             auto m = s.core->get(keyed);
             CHECK(m && m->sends == 1 && m->next_try_at > 0);
