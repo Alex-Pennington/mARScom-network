@@ -1,6 +1,9 @@
 void Core::emcon_on() {
     {
         std::lock_guard<std::mutex> g(mu_);
+        // Every y asked before this order is void, also when EMCON was on
+        // already. Under mu_, so no release comes between; memory only.
+        if (gk_) gk_->drop_for_emcon();
         if (!emcon_.turn_on()) return;
         store_.set_flag("emcon", true);
         log("", "EMCON on: nothing is sent, acks included, until the operator releases it");
@@ -68,7 +71,8 @@ bool Core::release_emcon(const std::string& prepare_id, EmconAsk* now) {
     auto modes = setting_modes();
     std::lock_guard<std::mutex> g(mu_);
     EmconAsk a = emcon_facts_locked(std::move(modes));
-    if (!emcon_.release(prepare_id, a)) {
+    // A request confirmed before the EMCON is still going out: not yet.
+    if ((gk_ && gk_->sending()) || !emcon_.release(prepare_id, a)) {
         if (now) *now = std::move(a);
         return false;
     }

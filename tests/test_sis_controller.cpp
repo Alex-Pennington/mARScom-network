@@ -1083,6 +1083,32 @@ int main() {
         CHECK(!ok(call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", big}})));
         CHECK(f.count_reqs() == before);
 
+        // ---- a y from before an EMCON hands nothing down (issue #26)
+        {
+            const std::string since = "EMCON was switched on after this question; ask again";
+            const std::string em = s.written("FARSTN", "ASKED BEFORE EMCON");
+            const size_t at = f.count_reqs();
+            JsonValue p = parsed(call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", em}}));
+            CHECK(flag(p, "ok"));
+            s.now = s.now + 2;
+            s.core->emcon_on();
+            release_emcon(*s.core);
+            JsonValue r = parsed(call(*s.core, {{"cmd", "key_confirm"}, {"prepare_id", str(p, "prepare_id")}, {"confirm", "Y"}}));
+            CHECK(!flag(r, "ok") && str(r, "error") == since);
+            // Taken for its y, then EMCON and a release before the submit.
+            p = parsed(call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", em}}));
+            s.now = s.now + 2;
+            GaleKey::Held h;
+            std::string why;
+            CHECK(s.gk->take(str(p, "prepare_id"), h, &why));
+            s.core->emcon_on();
+            release_emcon(*s.core);
+            const GaleKeyReply k = s.gk->key(h);
+            CHECK(!k.reached && k.reason == since);
+            CHECK(f.count_reqs() == at && s.state(em) == "written");
+            CHECK(s.core->cancel(em, &why));
+        }
+
         // ---- the channel moves between the y and the submit: re-asked, nothing sent
         const std::string mv = s.written("FARSTN", "CHANNEL MOVES");
         JsonValue p1 = parsed(call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", mv}}));

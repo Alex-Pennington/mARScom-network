@@ -29,3 +29,25 @@ Refs #4. Verification is incomplete: read "Not run" before merging.
 - Run the three unit targets and `verification/integration.sh` on both candidates, on a host that is not a live station, before merge.
 - A structured sender field in the API needs `Core::decode_in` in mARScom-apps to store `ModemDecode::sender`, a `Store` column (Network and Apps hold matching copies), the API to return it, and `docs/api.md` to describe it. Until then the sender is in the decode row's events.
 - No issue is filed for these: the job's brief forbids issue changes. They are reported to the coordinator.
+
+## 2026-12-30: emcon-held-c9, a confirmation from before EMCON never keys (#26)
+
+**Changed**
+
+- `GaleKey::drop_for_emcon` drops every held confirmation that can lead to a transmission: message, standing permission, ALE call, and the steps `bench`, `first_on_air` and `ale_answer`. A later yes is refused: "EMCON was switched on after this question; ask again".
+- A question that is still being prepared when EMCON is ordered is not held. A confirmed request that is going out holds off the release of EMCON.
+- `Core::emcon_on` and the start call the drop. The same branch name in mARScom-apps carries the API paths.
+
+**Verified** (Munin, candidate 8 tree with both branches in place of its pins, `/scratch/marscom-c5/emcon-held-c9`)
+
+- `ctest --test-dir core-build -j 4 --output-on-failure`: 82 of 82 passed, exit 0.
+- `ctest -R "^(test_gale_key|test_steps|test_ale_call|test_ale_only)$" --repeat until-fail:5`: passed, exit 0.
+- `python3 -I tests/test_setup_never_keys.py -v Practice` (mARScom-station test file of branch `fix/no-key-c9`): 7 of 7 passed.
+- Candidate 8 sources with the new tests: `test_gale_key`, `test_sis_controller`, `test_steps`, `test_ale_call`, `test_ale_only` and the named station test fail.
+
+**Next** (no issue is filed: the brief forbids issue changes; reported to the coordinator)
+
+- A burst or ALE call that the controller already has is not recalled by EMCON.
+- `roundtrip_start` and retransmit take `confirm=Y` with no question held in the core.
+- An ALE host with no message core does not revoke standing permissions on EMCON.
+- gale-web can list the new refusal text with its lost-question texts.

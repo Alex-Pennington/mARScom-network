@@ -6,6 +6,7 @@ void Core::start() {
         log("", "station " + cfg_.station + " starting on " + modem_->describe());
         // Each start of the program is in EMCON, before any thread can send.
         emcon_.by_start();
+        if (gk_) gk_->drop_for_emcon();
         store_.set_flag("emcon", true);
         log("", "EMCON is on because the station started again: nothing is sent until the operator releases it");
         // link = controller: a row written and asked was handed down by a core
