@@ -262,6 +262,7 @@ public:
     std::vector<Store::Keyed> keyed_last_hour();
 
     CoreStatus status();
+    std::vector<std::string> store_problems() const override;
     // greybeard-ale's link state (see link_monitor.h). Set before start().
     void set_link_monitor(std::shared_ptr<LinkMonitor> m) { link_ = std::move(m); }
     LinkMonitor* link_monitor() const override { return link_.get(); }
@@ -490,6 +491,59 @@ private:
     // Every line goes through without_dial_tags first (no capture name with its
     // _<dial>kHz tag reaches the log).
     void record_event(const std::string& msg_id, const std::string& text);
+    // The EMCON flag and the log lines the store has not taken yet: written
+    // only if that needs no wait. Caller holds mu_.
+    void write_waiting();
+    std::atomic<bool> rx_lost_{false};  // the modem asks: ModemDriver::Callbacks::stored
+    // Whoever writes under mu_ takes a turn: mu_ and the store's write lock
+    // together. No thread waits for another connection's lock while it holds
+    // mu_, so EMCON, status and the loop are never behind that lock.
+    enum class Turn {
+        once,     // one try: the loop and a key order
+        operate,  // an operator's command: waits kOperatorWait, then nothing is done
+        traffic,  // received and sent traffic: waits until the core stops
+    };
+    // Below the screen's request limit (mARScom-web REQUEST_TIMEOUT_MS, 5 s).
+    static constexpr std::chrono::seconds kOperatorWait{3};
+    // The one lock order of the core: mu_, then the station book's lock
+    // (Ops::mu_), then the store's write lock. The write lock is always taken
+    // last. A turn reads the book while it holds the write lock, and a book
+    // write holds the book's lock while it waits for the write lock: a turn
+    // that had the write lock first would wait for that writer, and the writer
+    // for the turn. So a turn takes all three or none, and waits for none of
+    // the two locks while it holds mu_. No other mutex a turn takes is held by
+    // a writer of another connection.
+    struct StoreTurn {
+        StoreTurn(Core& core, Turn turn);
+        ~StoreTurn() noexcept(false);  // commits, then lets mu_ go
+        explicit operator bool() const { return lock.owns_lock(); }
+        void commit();  // ends the store's part; mu_ stays held
+        Core& c;
+        std::unique_lock<std::mutex> lock;
+        std::unique_lock<std::recursive_mutex> book;  // let go before mu_
+        bool open = false;
+        bool traffic = false;
+        bool counted = false;  // a failure goes in store_failed_
+        size_t acks = 0;   // acks_ and after_ at the start: a failed commit takes
+        size_t after = 0;  // the later ones back
+        int uncaught;
+    };
+    using Lines = std::vector<std::pair<std::string, std::string>>;  // log lines: msg id, text
+    // A write of another connection (the station book, the clear bytes) would
+    // wait for this thread's own transaction: it runs after the commit, and
+    // with mu_ let go, so no wait for the write lock is under it (what is
+    // queued outside a turn is run by the loop). Caller holds mu_.
+    void after_commit(std::function<Lines()> f);
+    void run_after();  // caller holds no lock
+    void say(const Lines& lines);  // caller holds mu_
+    std::atomic<int64_t> waiting_since_s_{0};  // steady clock: since when traffic waits; 0: none
+    std::atomic<int> store_failed_{0};         // writes given up or refused since the start
+    std::vector<std::function<Lines()>> after_;
+    bool in_turn_ = false;
+    std::atomic<bool> stopping_{false};
+    std::atomic<int> turns_waiting_{0};  // traffic turns: the loop lets them go first
+    bool emcon_unwritten_ = false;
+    std::deque<std::pair<std::string, std::string>> log_waiting_;  // msg id, text
     void log(const std::string& msg_id, const std::string& text);
     std::string without_dial_tags(const std::string& text);
     void release_due_parts();  // caller holds mu_

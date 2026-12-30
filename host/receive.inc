@@ -15,7 +15,7 @@ void Core::sis_in(const SisIndication& in) {
     // can come again from another node. Provenance only; nothing acts on it.
     if (!d.sender.empty())
         guarded("sender", [&] {
-            std::lock_guard<std::mutex> g(mu_);
+            StoreTurn g(*this, Turn::traffic);
             const std::string id = "DEC-" + d.sha256.substr(0, 12);
             if (store_.exists(id)) log(id, "sender: 5066 node " + d.sender + ", over SIS");
         });
@@ -50,7 +50,7 @@ void Core::handle_rx(const std::string& bytes, bool from_sis) {
             for (auto& a : pending) a->ready.notify_all();
         }
     } notify;
-    std::lock_guard<std::mutex> g(mu_);
+    StoreTurn g(*this, Turn::traffic);
     // The air heard now restarts the gap; a late decode's bytes do not (kLateDecodeS).
     bool late = false;
     if (auto p = pending_late_.find(std::this_thread::get_id()); p != pending_late_.end()) {
@@ -195,6 +195,7 @@ void Core::handle_rx(const std::string& bytes, bool from_sis) {
         if (duplicate) {
             if (passive) continue;  // preserve the live frame ACK's state
             if (!live_copy(f.id, f.src, f.dst, f.prec, f.body, "received")) continue;
+            if (t_again) continue;  // stored at an earlier try, and answered then
             log(f.id, to_all ? "heard the broadcast from " + f.src + " again"
                              : "duplicate from " + f.src + ", acking again");
         } else {

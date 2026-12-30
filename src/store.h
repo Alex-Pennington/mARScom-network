@@ -86,7 +86,15 @@ public:
 
     // Synchronous, non-nesting batch. The caller must serialize access and
     // publish effects outside the database only after this returns.
+    // Inside a begun transaction it is a savepoint of it.
     void atomic(const std::function<void()>& writes);
+    // As atomic(), but never waits for another connection's lock: false, and
+    // nothing written, when there is one. Inside atomic() it just runs.
+    bool try_atomic(const std::function<void()>& writes);
+    // Takes the write lock if it is free now: false when another connection
+    // holds it. What is written then never waits, up to commit().
+    bool try_begin();
+    void commit();  // throws, and rolls back, when the store refuses it
     void insert(const Message& m);
     // Caller has matched the live copy under the Core lock.
     bool confirm_live(const std::string& id, const std::string& service);
@@ -291,6 +299,8 @@ public:
 private:
     void requeue_impl(const std::string& id, bool keep_sends, bool automatic);
     void exec(const char* sql);
+    void commit_after(const std::function<void()>& writes);
+    static constexpr int kBusyMs = 2000;  // how long one statement waits for a lock
     sqlite3* db_ = nullptr;
     std::unique_ptr<Stmt> message_read_, back_read_, receipt_read_, reception_read_;
     std::unique_ptr<Stmt> all_asks_, filtered_asks_;

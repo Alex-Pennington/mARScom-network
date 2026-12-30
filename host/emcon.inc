@@ -1,16 +1,20 @@
 void Core::emcon_on() {
+    bool newly;
     {
         std::lock_guard<std::mutex> g(mu_);
         // Every y asked before this order is void, also when EMCON was on
         // already. Under mu_, so no release comes between; memory only.
         if (gk_) gk_->drop_for_emcon();
-        if (!emcon_.turn_on()) return;
-        store_.set_flag("emcon", true);
-        log("", "EMCON on: nothing is sent, acks included, until the operator releases it");
+        newly = emcon_.turn_on();
+        if (newly) emcon_unwritten_ = true;
     }
     // gale-key revokes every standing grant on EMCON, and a revoked grant
-    // doesn't come back by itself: the core's modes go off with them.
+    // doesn't come back by itself: the core's modes go off with them. Nothing
+    // of the store comes before this, and a repeated order sends it again.
     if (gk_) gk_->revoke("all", "EMCON on");
+    if (!newly) return;
+    std::lock_guard<std::mutex> g(mu_);
+    log("", "EMCON on: nothing is sent, acks included, until the operator releases it");
 }
 
 bool Core::emcon() {
@@ -69,14 +73,24 @@ EmconAsk Core::emcon_ask() {
 
 bool Core::release_emcon(const std::string& prepare_id, EmconAsk* now) {
     auto modes = setting_modes();
-    std::lock_guard<std::mutex> g(mu_);
+    StoreTurn g(*this, Turn::operate);
     EmconAsk a = emcon_facts_locked(std::move(modes));
     // A request confirmed before the EMCON is still going out: not yet.
     if ((gk_ && gk_->sending()) || !emcon_.release(prepare_id, a)) {
         if (now) *now = std::move(a);
         return false;
     }
-    store_.set_flag("emcon", false);
+    // Only a stored release lets anything go. mu_ is held from the memory flag
+    // going off to the commit, and every reader of it takes mu_: nobody sees
+    // "off" for a release that is not stored.
+    try {
+        store_.set_flag("emcon", false);
+        g.commit();
+    } catch (const std::exception& e) {
+        emcon_.turn_on();  // a new period: the y just given releases nothing later
+        throw std::runtime_error(std::string("EMCON stays on: the release could not be stored (") + e.what() + ")");
+    }
+    emcon_unwritten_ = false;
     wake_loopback_locked();
     log("", "EMCON off: released by the operator; " + std::to_string(a.waiting()) + " message(s) waited");
     return true;

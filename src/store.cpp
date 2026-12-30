@@ -134,7 +134,7 @@ Store::Store(const std::string& path, bool durable) {
         sqlite3_close(db_);
         throw std::runtime_error("cannot open store " + path + ": " + err);
     }
-    sqlite3_busy_timeout(db_, 2000);
+    sqlite3_busy_timeout(db_, kBusyMs);
     exec("PRAGMA journal_mode=WAL");
     exec(durable ? "PRAGMA synchronous=FULL" : "PRAGMA synchronous=NORMAL");
     exec(
@@ -375,9 +375,52 @@ int64_t Store::next_counter(const std::string& key, int64_t wrap) {
 }
 
 void Store::atomic(const std::function<void()>& writes) {
+    if (!sqlite3_get_autocommit(db_)) {
+        exec("SAVEPOINT item");
+        try {
+            writes();
+            exec("RELEASE item");
+        } catch (...) {
+            sqlite3_exec(db_, "ROLLBACK TO item; RELEASE item", nullptr, nullptr, nullptr);
+            throw;
+        }
+        return;
+    }
     exec("BEGIN IMMEDIATE");
+    commit_after(writes);
+}
+
+bool Store::try_atomic(const std::function<void()>& writes) {
+    if (!sqlite3_get_autocommit(db_)) {
+        writes();
+        return true;
+    }
+    if (!try_begin()) return false;
+    commit_after(writes);
+    return true;
+}
+
+bool Store::try_begin() {
+    sqlite3_busy_timeout(db_, 0);
+    const int rc = sqlite3_exec(db_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr);
+    sqlite3_busy_timeout(db_, kBusyMs);
+    if ((rc & 0xff) == SQLITE_BUSY) return false;
+    if (rc != SQLITE_OK) throw std::runtime_error(std::string("sqlite: ") + sqlite3_errmsg(db_));
+    return true;
+}
+
+void Store::commit_after(const std::function<void()>& writes) {
     try {
         writes();
+    } catch (...) {
+        if (!sqlite3_get_autocommit(db_)) sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+        throw;
+    }
+    commit();
+}
+
+void Store::commit() {
+    try {
         exec("COMMIT");
     } catch (...) {
         if (!sqlite3_get_autocommit(db_)) sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
@@ -760,8 +803,7 @@ std::vector<Message> Store::out_copies(const std::string& original_id, const std
 
 bool Store::close_receipted_copies(const OutReceipt& r, const std::vector<Message>& copies) {
     bool dropped = false;
-    exec("BEGIN");
-    try {
+    atomic([&] {
         auto record = [&](const std::string& id) {
             Stmt(db_, "INSERT OR IGNORE INTO out_receipts (out_id, receipt_msg_id, by, at) VALUES (?, ?, ?, ?)")
                 .bind(1, id).bind(2, r.receipt_id).bind(3, r.by).bind(4, r.at).step();
@@ -777,11 +819,7 @@ bool Store::close_receipted_copies(const OutReceipt& r, const std::vector<Messag
             }
             Stmt(db_, "UPDATE messages SET next_try_at = 0 WHERE id = ?").bind(1, m.id).step();
         }
-        exec("COMMIT");
-    } catch (...) {
-        exec("ROLLBACK");
-        throw;
-    }
+    });
     return dropped;
 }
 

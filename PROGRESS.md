@@ -82,3 +82,29 @@ branches. Slowness: `CPUQuota=30%` (10% for `test_gale_key`), or `SLOW_MS=200` t
   `fsync` spike of 4.6 s on every seventh call for this reason only, and stays as it is.
 - `std::gmtime` in `src/greybeard_modem.cpp` and `std::strerror` in several files of the core
   return shared buffers. Not changed, not filed: the coordinator has the list.
+
+## 2026-12-30: a database lock loses nothing (#27), worker `store-lock-c9`
+
+- Changed, here and in mARScom-apps branch `fix/store-lock-c9`, on top of `fix/emcon-held-c9`:
+  - EMCON on sends gale-key its revoke without a wait for the database, also on a repeated order.
+  - A capture counts as taken only once the store has it.
+  - No thread waits for another connection's lock while it holds the core's lock. Received and sent
+    traffic waits until the core stops. An operator's command gives up after 3 s with nothing done.
+    A key order and the loop try once. Log lines are kept and written later.
+  - `station_health` names traffic that waits, and a failed write, under `health.problems`.
+  - A release of EMCON that the store does not take leaves the station in EMCON.
+  - A capture listing with a payload the store does not take is tried again, from 5 s doubled to
+    10 min, has one health line, and sends no ACK again. A restart tries it at once.
+  - One lock order: the core's lock, the station book's lock, the store's write lock. A turn
+    takes all three or none. Before, a turn that held the write lock read the book, a book write
+    that held the book's lock waited for the write lock, and the write was refused after 2 s.
+    What a turn defers (book entries, clear bytes) runs with no core lock held.
+- Verified on Munin: candidate 8 assembled with these branches, `ctest --test-dir core-build -j 4`,
+  83 of 83 passed.
+- Not covered:
+  - A commit on a disk that stands still is still made under the core's lock.
+  - A live burst that still waits when the core stops is lost.
+  - Loose text held for its quiet time is in memory only.
+  - A command of several writes can end part done, as before.
+  - gale-term waits 1 s for a reply, less than the 3 s of an operator's command.
+- Next: merge `fix/emcon-held-c9` first or with this branch. No issue filed.
