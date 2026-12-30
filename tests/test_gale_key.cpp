@@ -441,7 +441,7 @@ int main() {
         s.set_channel(f, "P1");
         const std::string since = "EMCON was switched on after this question; ask again";
         CHECK(s.gk->emcon_period() > 0);  // new API: the start orders it too
-        auto prepare_id = [&](std::map<std::string, std::string> req) {
+        auto prepare_id = [&](const std::vector<std::pair<std::string, std::string>>& req) {
             const std::string id = str(parsed(call(*s.core, req)), "prepare_id");
             CHECK(!id.empty());
             s.now = s.now + 2;
