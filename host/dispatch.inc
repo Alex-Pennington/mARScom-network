@@ -83,6 +83,7 @@ std::optional<Store::ReceptionRow> Core::reception(const std::string& id) {
 
 void Core::tick() {
     std::lock_guard<std::mutex> g(mu_);
+    write_waiting();
     if (link_) {
         // Log when the clock source changes, so the log shows when message
         // times stopped (or started) coming from WWV.

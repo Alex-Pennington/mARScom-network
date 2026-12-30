@@ -490,6 +490,11 @@ private:
     // Every line goes through without_dial_tags first (no capture name with its
     // _<dial>kHz tag reaches the log).
     void record_event(const std::string& msg_id, const std::string& text);
+    // The EMCON flag and the log lines the store has not taken yet: written
+    // only if that needs no wait. Caller holds mu_.
+    void write_waiting();
+    bool emcon_unwritten_ = false;
+    std::deque<std::pair<std::string, std::string>> log_waiting_;  // msg id, text
     void log(const std::string& msg_id, const std::string& text);
     std::string without_dial_tags(const std::string& text);
     void release_due_parts();  // caller holds mu_

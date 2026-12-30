@@ -134,7 +134,7 @@ Store::Store(const std::string& path, bool durable) {
         sqlite3_close(db_);
         throw std::runtime_error("cannot open store " + path + ": " + err);
     }
-    sqlite3_busy_timeout(db_, 2000);
+    sqlite3_busy_timeout(db_, kBusyMs);
     exec("PRAGMA journal_mode=WAL");
     exec(durable ? "PRAGMA synchronous=FULL" : "PRAGMA synchronous=NORMAL");
     exec(
@@ -376,6 +376,29 @@ int64_t Store::next_counter(const std::string& key, int64_t wrap) {
 
 void Store::atomic(const std::function<void()>& writes) {
     exec("BEGIN IMMEDIATE");
+    commit_after(writes);
+}
+
+bool Store::try_atomic(const std::function<void()>& writes) {
+    if (!sqlite3_get_autocommit(db_)) {
+        writes();
+        return true;
+    }
+    if (!try_begin()) return false;
+    commit_after(writes);
+    return true;
+}
+
+bool Store::try_begin() {
+    sqlite3_busy_timeout(db_, 0);
+    const int rc = sqlite3_exec(db_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr);
+    sqlite3_busy_timeout(db_, kBusyMs);
+    if ((rc & 0xff) == SQLITE_BUSY) return false;
+    if (rc != SQLITE_OK) throw std::runtime_error(std::string("sqlite: ") + sqlite3_errmsg(db_));
+    return true;
+}
+
+void Store::commit_after(const std::function<void()>& writes) {
     try {
         writes();
         exec("COMMIT");
