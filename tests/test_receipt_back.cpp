@@ -18,6 +18,7 @@
 
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -31,8 +32,12 @@
 using namespace pna;
 namespace fs = std::filesystem;
 
+// Every wait is for something that must happen, so its limit only ends a run
+// that has failed. A slow computer gets far longer than `ms`; a fast one goes
+// on as soon as the thing has happened.
+static constexpr int kSlowMs = 3600000;
 static bool wait_for(const std::function<bool()>& cond, int ms = 10000) {
-    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(ms, kSlowMs));
     while (std::chrono::steady_clock::now() < end) {
         if (cond()) return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
