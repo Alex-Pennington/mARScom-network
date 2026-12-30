@@ -416,6 +416,16 @@ public:
     // nothing is ever handed down and every burst stays written.
     void set_gale_key(std::shared_ptr<GaleKey> g);
     GaleKey* gale_key() const override { return gk_.get(); }
+    // Where the y of an order with no burst is held (GaleKey::hold_order):
+    // the station controller's caller, else one with no link, so a station
+    // without a controller holds its questions the same way.
+    GaleKey& orders();
+    // The y of an order (retransmit, roundtrip_start): takes its held question,
+    // which named `binding`. Null with *error when there is none, it was held
+    // before an EMCON, or it named something else. While the result lives,
+    // EMCON is not released (GaleKey::Sending).
+    std::unique_ptr<GaleKey::Sending> answer_order(const std::string& order, const std::string& prepare_id,
+                                                   const std::string& binding, std::string* error);
     // The burst an operator's y would key: by message id, or by burst file
     // name. False with *error when it may not be handed to the controller: not
     // a written burst of ours, already asked, no route (the route function
@@ -683,6 +693,11 @@ private:
     bool key_checks(const Store::KeyRow& r, std::string* error, const std::string* channel = nullptr);
     bool handed_down(const Message& m, std::string* error);  // mu_ held; written, and the controller has it
     std::shared_ptr<GaleKey> gk_;
+    // orders() without a controller; null until first asked. orders_mu_ is
+    // taken with or without mu_, and nothing is taken under it.
+    std::mutex orders_mu_;
+    std::unique_ptr<GaleKey> orders_;
+    GaleKey* orders_made();
     std::set<std::string> key_queued_;    // automatic keys handed to gale-key's thread, not yet claimed
     std::map<std::string, std::chrono::steady_clock::time_point> key_retry_;  // gale-key wasn't reached: not before
     std::set<std::string> key_told_;      // bursts already logged as never to be asked of gale-key
