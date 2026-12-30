@@ -685,6 +685,8 @@ static void capture_admission(const fs::path& base) {
             live(f, s, data);
             b.pump();
             CHECK(wait_for([&] { return f.count_reqs() >= 1; }, 5000));
+            // The count is written after the send is queued, so it can trail the request.
+            CHECK(wait_for([&] { return b.auto_sent_last_hour() >= 1; }, 5000));
             CHECK(b.auto_sent_last_hour() == 1);
             if (f.count_reqs()) CHECK(f.req(0).sap == 14 && f.req(0).service == "mars");
             capture(s, "late", data);
@@ -1387,7 +1389,13 @@ int main() {
         CHECK(wait_for([&] { return s.link->bound("mars", false); }, 5000));
         const std::string id = s.written("FARSTN", "NOBODY ACKS THIS");
         CHECK(flag(s.y(id), "asked"));
-        CHECK(wait_for([&] { return s.state(id) == "sent"; }, 5000));
+        // "sent" lasts only the 1 s of the ack timer, which a slow disk can hide
+        // from a poll: its log line stays.
+        CHECK(wait_for([&] {
+            for (auto& e : s.core->events(0, 5000))
+                if (e.msg_id == id && has(e.text, "sent, waiting for ack")) return true;
+            return false;
+        }, 5000));
         CHECK(wait_for([&] { return s.state(id) != "sent"; }, 8000));
         if (s.state(id) != "unacked") std::cout << "  after the ack timer: " << s.state(id) << "\n";
         CHECK(s.state(id) == "unacked");
