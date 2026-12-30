@@ -138,13 +138,20 @@ struct Controller {
     }
 };
 
+// A modem that keeps what it is given to send; on_send runs inside send().
 struct Quiet : ModemDriver {
     Callbacks cb;
+    std::function<void(const std::string&)> on_send;
+    std::atomic<int> sends{0};
     void start(Callbacks c) override { cb = c; }
     void stop() override {}
     bool ready() const override { return true; }
     bool busy() const override { return false; }
-    bool send(const std::string&) override { return true; }
+    bool send(const std::string& bytes) override {
+        if (on_send) on_send(bytes);
+        ++sends;
+        return true;
+    }
     std::string describe() const override { return "quiet"; }
 };
 
@@ -264,7 +271,9 @@ void capture_under_a_lock() {
         nap(7000);
         CHECK(!seen());
         lock.release();
-        CHECK(wait_for([&] { return rows() == 1 && decodes() == 1; }));
+        const bool ok = wait_for([&] { return rows() == 1 && decodes() == 1; }, 20000);
+        std::cout << "capture listing: " << (ok ? "stored later" : "LOST") << "\n";
+        CHECK(ok);
         CHECK(wait_for(seen));
         core.stop();
     }
@@ -277,11 +286,198 @@ void capture_under_a_lock() {
     again.stop();
 }
 
+// Longer than the old limits of every path (two statements of 2 s each).
+constexpr int kOldLimitsMs = 7000;
+
+// One core with a quiet modem, out of EMCON.
+struct Station {
+    fs::path dir;
+    std::string db;
+    Quiet* modem = nullptr;
+    std::unique_ptr<Core> core;
+    explicit Station(const char* name) : dir(work_dir(name)), db((dir / "A.db").string()) {
+        auto m = std::make_unique<Quiet>();
+        modem = m.get();
+        core = std::make_unique<Core>(CoreConfig{"A", db, 3, 1, true}, std::move(m));
+        core->set_services(test_services());
+        core->set_ops(std::make_shared<Ops>("A", db));
+        core->start();
+        release_emcon(*core);
+    }
+    ~Station() { core->stop(); }
+    std::string state(const std::string& id) {
+        const auto m = core->get(id);
+        return m ? m->state : std::string("absent");
+    }
+    std::string submit(const std::string& channel = "") {
+        std::string err;
+        const std::string id = core->submit("B", 'R', "OUT UNDER A LOCK", &err, SendOpts::in("mars", channel));
+        if (id.empty()) std::cout << "submit: " << err << "\n";
+        CHECK(!id.empty());
+        CHECK(wait_for([&] { return modem->sends.load() == 1; }));
+        return id;
+    }
+};
+
+const std::string kIn = encode(Frame{FrameType::Msg, "B-1", "B", "A", 'R', "IN UNDER A LOCK"});
+
+// A live burst, as Core::sis_in hands it on: the decode, then its bytes.
+void live(Quiet& modem) {
+    ModemDecode d;
+    d.bytes = kIn;
+    d.source = "test";
+    d.service = "mars";
+    d.live = true;
+    modem.cb.on_decode(d);
+    modem.cb.on_rx(kIn);
+}
+
+// What f does while another connection holds the lock for longer than the old
+// limits: it is stored once the lock is gone.
+template <class F, class S>
+void held(Station& st, const char* what, F f, S stored) {
+    Lock lock(st.db);
+    std::thread t(f);
+    nap(kOldLimitsMs);
+    lock.release();
+    t.join();
+    const bool ok = wait_for(stored, 20000);
+    std::cout << what << ": " << (ok ? "stored later" : "LOST") << "\n";
+    CHECK(ok);
+}
+
+void live_reception() {
+    Station st("live");
+    held(st, "live reception", [&] { live(*st.modem); }, [&] {
+        return st.state("B-1") == "received" && st.modem->sends == 1 &&
+               count_of(st.db, "SELECT COUNT(*) FROM messages WHERE id LIKE 'DEC-%'") == 1;
+    });
+}
+
+void send_done_and_ack() {
+    Station st("ack");
+    const std::string id = st.submit();
+    held(st, "send done of a message", [&] { st.modem->cb.on_tx_done(true, ""); },
+         [&] { return st.state(id) == "sent"; });
+    const std::string ack = encode(Frame{FrameType::Ack, id, "B", "A", 'R', ""});
+    held(st, "acknowledgement received", [&] { st.modem->cb.on_rx(ack); }, [&] { return st.state(id) == "acked"; });
+}
+
+void send_done_of_our_ack() {
+    Station st("ourack");
+    live(*st.modem);
+    CHECK(wait_for([&] { return st.modem->sends == 1; }));
+    st.modem->cb.on_tx_written("ack.wav");
+    held(st, "send done of our ack", [&] { st.modem->cb.on_tx_done(true, ""); },
+         [&] { return st.core->answer_bursts() == 1; });
+}
+
+// A log line and an operator's command while the lock is held.
+void line_and_command() {
+    Station st("line");
+    Lock lock(st.db);
+    st.core->note("a line under a lock");
+    std::string err, why;
+    try {
+        st.core->submit("B", 'R', "NOT DONE", &err, SendOpts::in("mars", ""));
+    } catch (const std::exception& e) {
+        why = e.what();
+    }
+    std::cout << "an operator's command: " << (why.empty() ? "no error" : why) << "\n";
+    CHECK(why.find("nothing was done") != std::string::npos);
+    lock.release();
+    const bool ok = wait_for(
+        [&] { return count_of(st.db, "SELECT COUNT(*) FROM events WHERE text = 'a line under a lock'") == 1; }, 20000);
+    std::cout << "event log: " << (ok ? "stored later" : "LOST") << "\n";
+    CHECK(ok);
+    nap(500);
+    CHECK(count_of(st.db, "SELECT COUNT(*) FROM messages WHERE body = 'NOT DONE'") == 0);
+}
+
+// Status and EMCON answer while received traffic waits for the lock, and a
+// stop ends the wait.
+void nothing_waits_behind_traffic() {
+    auto st = std::make_unique<Station>("behind");
+    Lock lock(st->db);
+    std::atomic<bool> in{false}, done{false};
+    std::thread t([&] {
+        in = true;
+        live(*st->modem);
+    });
+    CHECK(wait_for([&] { return in.load(); }));
+    nap(500);
+    std::thread order([&] {
+        CHECK(st->core->status().station == "A");
+        try {
+            st->core->emcon_on();
+        } catch (const std::exception& e) {
+            CHECK(!"EMCON on threw");
+        }
+        CHECK(st->core->emcon());
+        done = true;
+    });
+    CHECK(wait_for([&] { return done.load(); }, 30000));
+    order.join();
+    st->core->stop();  // ends the item's wait, the lock still held
+    t.join();
+    lock.release();
+}
+
+// Nothing leaves the core before what it belongs to is committed.
+void committed_then_sent() {
+    Station st("order");
+    std::atomic<int> checked{0};
+    st.modem->on_send = [&](const std::string&) {
+        sqlite3* db = nullptr;
+        sqlite3_open(st.db.c_str(), &db);
+        // Free: the core holds no transaction while it hands bytes over.
+        CHECK(sqlite3_exec(db, "BEGIN IMMEDIATE; COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(db);
+        ++checked;
+    };
+    // A made-up channel of the plan: a written burst names one.
+    CHECK(ApiServer::handle(*st.core, "{\"cmd\":\"channel_put\",\"name\":\"P1\",\"frequency\":\"5000\",\"service\":\"mars\"}")
+              .find("\"ok\":true") != std::string::npos);
+    const std::string id = st.submit("P1");
+    CHECK(checked == 1);
+    st.modem->cb.on_tx_written("msg.wav");
+    st.modem->cb.on_tx_done(true, "");
+    CHECK(wait_for([&] { return st.state(id) == "written"; }));
+    KeyItem item;
+    std::string err;
+    if (!st.core->key_item(id, "", item, &err)) std::cout << "key_item: " << err << "\n";
+    CHECK(err.empty());
+    {
+        // A key order is answered at once while the lock is held: nothing is keyed.
+        Lock lock(st.db);
+        err.clear();
+        CHECK(!st.core->claim_key(item, &err));
+        CHECK(err.find("busy") != std::string::npos);
+    }
+    CHECK(st.core->claim_key(item, &err));
+    // The claim is committed by the time the caller may key.
+    CHECK(count_of(st.db, "SELECT COUNT(*) FROM messages WHERE id = '" + id + "' AND burst = 'msg.wav' AND key_asked = 1") == 1);
+    // The ack of a received message leaves only after the message is stored.
+    const int before = checked;
+    st.modem->on_send = [&](const std::string&) {
+        CHECK(count_of(st.db, "SELECT COUNT(*) FROM messages WHERE id = 'B-1'") == 1);
+        ++checked;
+    };
+    live(*st.modem);
+    CHECK(wait_for([&] { return checked.load() > before; }));
+}
+
 }  // namespace
 
 int main() {
-    emcon_under_a_lock();
-    capture_under_a_lock();
+    for (auto* test : {emcon_under_a_lock, capture_under_a_lock, live_reception, send_done_and_ack, send_done_of_our_ack, line_and_command, nothing_waits_behind_traffic, committed_then_sent}) {
+        try {
+            test();
+        } catch (const std::exception& e) {
+            std::cout << "a case threw: " << e.what() << "\n";
+            CHECK(!"a case threw");
+        }
+    }
     fs::remove_all(fs::current_path() / ("store_lock." + std::to_string(::getpid())));
     return check::report("test_store_lock");
 }

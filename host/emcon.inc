@@ -73,7 +73,7 @@ EmconAsk Core::emcon_ask() {
 
 bool Core::release_emcon(const std::string& prepare_id, EmconAsk* now) {
     auto modes = setting_modes();
-    std::lock_guard<std::mutex> g(mu_);
+    StoreTurn g(*this, Turn::operate);
     EmconAsk a = emcon_facts_locked(std::move(modes));
     // A request confirmed before the EMCON is still going out: not yet.
     if ((gk_ && gk_->sending()) || !emcon_.release(prepare_id, a)) {

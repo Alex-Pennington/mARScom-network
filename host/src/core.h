@@ -494,6 +494,39 @@ private:
     // only if that needs no wait. Caller holds mu_.
     void write_waiting();
     std::atomic<bool> rx_lost_{false};  // the modem asks: ModemDriver::Callbacks::stored
+    // Whoever writes under mu_ takes a turn: mu_ and the store's write lock
+    // together. No thread waits for another connection's lock while it holds
+    // mu_, so EMCON, status and the loop are never behind that lock.
+    enum class Turn {
+        once,     // one try: the loop and a key order
+        operate,  // an operator's command: waits kOperatorWait, then nothing is done
+        traffic,  // received and sent traffic: waits until the core stops
+    };
+    // Below the screen's request limit (mARScom-web REQUEST_TIMEOUT_MS, 5 s).
+    static constexpr std::chrono::seconds kOperatorWait{3};
+    struct StoreTurn {
+        StoreTurn(Core& core, Turn turn);
+        ~StoreTurn() noexcept(false);  // commits, then lets mu_ go
+        explicit operator bool() const { return lock.owns_lock(); }
+        void commit();  // ends the store's part; mu_ stays held
+        Core& c;
+        std::unique_lock<std::mutex> lock;
+        bool open = false;
+        size_t acks = 0;   // acks_ and after_ at the start: a failed commit takes
+        size_t after = 0;  // the later ones back
+        int uncaught;
+    };
+    using Lines = std::vector<std::pair<std::string, std::string>>;  // log lines: msg id, text
+    // A write of another connection (the station book, the clear bytes) would
+    // wait for this thread's own transaction: it runs after the commit, when
+    // the lock is free (else the loop runs it). Caller holds mu_.
+    void after_commit(std::function<Lines()> f);
+    void run_after();  // caller holds mu_, no turn open
+    void say(const Lines& lines);  // caller holds mu_
+    std::vector<std::function<Lines()>> after_;
+    bool in_turn_ = false;
+    std::atomic<bool> stopping_{false};
+    std::atomic<int> turns_waiting_{0};  // traffic turns: the loop lets them go first
     bool emcon_unwritten_ = false;
     std::deque<std::pair<std::string, std::string>> log_waiting_;  // msg id, text
     void log(const std::string& msg_id, const std::string& text);

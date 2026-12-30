@@ -1,4 +1,5 @@
 void Core::start() {
+    stopping_ = false;
     {
         std::lock_guard<std::mutex> g(mu_);
         int n = store_.requeue_interrupted();
@@ -50,6 +51,7 @@ void Core::start() {
 }
 
 void Core::stop() {
+    stopping_ = true;  // ends every wait for the store, before the threads are joined
     if (gk_) gk_->halt();
     if (!running_.exchange(false)) return;
     if (cfg_.instant_loopback) {
@@ -140,7 +142,7 @@ std::string Core::admit(const std::string& to, char prec, const std::string& bod
     m.state = held ? "held" : "queued";
     const auto event = without_dial_tags(std::string(held ? "held " : "queued ") + prec_name(prec) +
         " for " + to + " (" + shown_service(m.world) + (m.channel.empty() ? std::string() : ", channel " + m.channel) + ")");
-    std::lock_guard<std::mutex> g(mu_);
+    StoreTurn g(*this, Turn::operate);
     if (!o.resend_of.empty()) {
         auto original = store_.get(o.resend_of);
         if (original && original->direction == "out" && original->world == m.world && original->body == m.body)
@@ -166,6 +168,7 @@ std::string Core::admit(const std::string& to, char prec, const std::string& bod
         if (m.body.empty()) return {};
         return fail("message is longer than " + std::to_string(kMaxBody) + " bytes");
     }
+    g.commit();  // stored before it is scheduled or told
     if (!held) wake_loopback_locked();
     if (log_fn_) log_fn_(m.id + ": " + event);
     return m.id;
