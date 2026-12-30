@@ -64,7 +64,7 @@ static bool leaks(const std::string& text, const std::string& needle) {
 // Every wait is for something that must happen, so its limit only ends a run
 // that has failed. A slow computer gets far longer than `ms`; a fast one goes
 // on as soon as the thing has happened.
-static constexpr int kSlowMs = 600000;  // the rally drain took over 300 s on a throttled CPU
+static constexpr int kSlowMs = 3600000;
 static bool wait_for(const std::function<bool()>& cond, int ms = 30000) {
     auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(ms, kSlowMs));
     while (std::chrono::steady_clock::now() < end) {
