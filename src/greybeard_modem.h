@@ -87,6 +87,10 @@ struct GreybeardConfig {
     int tx_timeout_ms = 60000;
     int poll_ms = 500;
     int settle_ms = 30000;       // how long a listed file may stay missing or short
+    // A listing with something not stored is tried again after retry_first_ms,
+    // then at double the wait each time, up to retry_max_ms.
+    int retry_first_ms = 5000;
+    int retry_max_ms = 600000;
     // The outbox write-back: a burst is "written", not "sent", until gale-key
     // leaves BURST.key.json beside it saying it keyed it (or refused to).
     bool await_key = true;
@@ -107,6 +111,8 @@ public:
     bool ready() const override { return running_ && (cfg_.frames_only || !cfg_.mode.empty()); }
     bool busy() const override { return sending_; }
     bool send(const std::string& bytes) override;
+    bool gives_again() const override { return true; }
+    std::vector<std::string> problems() const override;
     std::string describe() const override;
     // Removes BURST.frame or BURST.wav from the outbox (its own file; never
     // a path, a dot file or another name).
@@ -155,6 +161,14 @@ private:
     std::set<std::string> seen_;
     std::set<std::string> known_dirs_;  // other folders already taken in (absolute, normal)
     std::map<std::string, long long> first_seen_ms_;
+    // Listings with something not stored, by key (under mu_): tried again
+    // later, each try after double the wait. A restart tries them at once.
+    struct Stuck {
+        std::string name;
+        long long next_ms = 0, wait_ms = 0;
+        std::set<std::string> taken;  // sha256 of the payloads that are stored
+    };
+    std::map<std::string, Stuck> stuck_;
     std::vector<ListingDir> more_dirs_;  // listing_dirs' last answer
     long long more_dirs_ms_ = -1;
     std::filesystem::file_time_type start_time_{};

@@ -61,8 +61,11 @@ Refs #4. Verification is incomplete: read "Not run" before merging.
     traffic waits until the core stops. An operator's command gives up after 3 s with nothing done.
     A key order and the loop try once. Log lines are kept and written later.
   - `station_health` names traffic that waits, and a failed write, under `health.problems`.
+  - A release of EMCON that the store does not take leaves the station in EMCON.
+  - A capture listing with a payload the store does not take is tried again, from 5 s doubled to
+    10 min, has one health line, and sends no ACK again. A restart tries it at once.
 - Verified on Munin: candidate 8 assembled with these branches, `ctest --test-dir core-build -j 4`,
-  83 of 83 passed. `test_store_lock` against candidate 8 without them: 20 checks failed.
+  83 of 83 passed.
 - Not covered:
   - A commit on a disk that stands still is still made under the core's lock.
   - A live burst that still waits when the core stops is lost.

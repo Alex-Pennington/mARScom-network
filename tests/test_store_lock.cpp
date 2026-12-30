@@ -13,16 +13,19 @@
 #include "services_fixture.h"
 
 #include <sqlite3.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -498,10 +501,217 @@ void operator_is_told() {
     CHECK(told);
 }
 
+void run_sql(const std::string& path, const std::string& sql) {
+    sqlite3* db = nullptr;
+    sqlite3_open(path.c_str(), &db);
+    sqlite3_busy_timeout(db, 60000);
+    CHECK(sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(db);
+}
+
+// A release of EMCON that the store does not take leaves the station in EMCON:
+// the write that fails, and the commit that fails (a full disk).
+void release_that_is_not_stored() {
+    const fs::path dir = work_dir("release");
+    const std::string db = (dir / "A.db").string();
+    auto m = std::make_unique<Quiet>();
+    Quiet& modem = *m;
+    Core core(CoreConfig{"A", db, 3, 1, true}, std::move(m));
+    core.set_services(test_services());
+    core.start();
+    std::string err;
+    CHECK(!core.submit("B", 'R', "WAITS FOR THE RELEASE", &err, SendOpts::in("mars", "")).empty());
+    const auto question = [&] { return core.emcon_ask().prepare_id; };
+    const auto yes = [&](const std::string& id) {
+        return ApiServer::handle(core, "{\"cmd\":\"emcon\",\"on\":\"N\",\"prepare_id\":\"" + id +
+                                           "\",\"confirm\":\"Y\"}");
+    };
+    const auto refused = [&](const char* what, const std::string& id, const std::string& reply) {
+        const bool told = reply.find("EMCON stays on") != std::string::npos;
+        std::cout << what << ": " << (core.emcon() ? "EMCON stays on" : "OUT OF EMCON")
+                  << (told ? ", told" : "") << ": " << reply << "\n";
+        CHECK(told);
+        CHECK(core.emcon());
+        nap(500);
+        CHECK(modem.sends == 0);
+        // A new period: the y that failed releases nothing later.
+        CHECK(yes(id).find("\"released\":false") != std::string::npos);
+        CHECK(core.emcon());
+    };
+
+    run_sql(db, "CREATE TRIGGER norel BEFORE INSERT ON meta WHEN NEW.key = 'flag:emcon' AND NEW.value = 0 "
+                "BEGIN SELECT RAISE(ABORT, 'refused'); END");
+    std::string id = question();
+    std::string reply = yes(id);
+    run_sql(db, "DROP TRIGGER norel");
+    refused("a release whose write fails", id, reply);
+
+    // Each failure on its own, from EMCON.
+    core.emcon_on();
+
+    // No file of this process grows: the statement runs, the commit fails.
+    std::signal(SIGXFSZ, SIG_IGN);
+    rlimit was{};
+    getrlimit(RLIMIT_FSIZE, &was);
+    id = question();
+    const auto full_disk = [&](const std::function<void()>& f) {
+        std::cout.flush();
+        rlimit none{1, was.rlim_max};
+        setrlimit(RLIMIT_FSIZE, &none);
+        f();
+        setrlimit(RLIMIT_FSIZE, &was);
+        std::cout.clear();
+    };
+    full_disk([&] { reply = yes(id); });
+    refused("a release whose commit fails", id, reply);
+
+    // The same for any command: a commit that fails is an error, never "done".
+    const std::string queued = core.queue(10).empty() ? std::string() : core.queue(10).front().id;
+    bool failed = false;
+    full_disk([&] {
+        std::string why;
+        try {
+            core.hold(queued, &why);
+        } catch (const std::exception&) {
+            failed = true;
+        }
+    });
+    CHECK(failed);
+    CHECK(count_of(db, "SELECT COUNT(*) FROM messages WHERE state = 'held'") == 0);
+
+    release_emcon(core);
+    CHECK(wait_for([&] { return modem.sends == 1; }));
+    core.stop();
+}
+
+GreybeardConfig capture_config(const fs::path& dir) {
+    fs::create_directories(dir / "cap");
+    GreybeardConfig g;
+    g.mode = "600S";
+    g.captures_dir = (dir / "cap").string();
+    g.work_dir = (dir / "work").string();
+    g.outbox_dir = (dir / "out").string();
+    g.state_file = (dir / "seen.txt").string();
+    g.poll_ms = 20;
+    g.settle_ms = 100;
+    g.retry_first_ms = 100;
+    g.retry_max_ms = 400;
+    return g;
+}
+
+// A listing of 110A payloads, the files first.
+void write_listing(const fs::path& cap, const std::string& stamp, const std::vector<std::string>& payloads) {
+    std::string files;
+    for (size_t i = 0; i < payloads.size(); ++i) {
+        const std::string name = stamp + ".m110a." + std::to_string(i) + ".bin";
+        std::ofstream(cap / name, std::ios::binary) << payloads[i];
+        files += std::string(i ? "," : "") + "{\"file\":\"" + name + "\",\"bytes\":" + std::to_string(payloads[i].size()) +
+                 ",\"sha256\":\"" + sha256_hex(payloads[i]) + "\"}";
+    }
+    std::ofstream(cap / (stamp + ".modems.json")) << "{\"service\":\"mars\",\"files\":[" << files << "]}";
+}
+
+bool has_line(const std::string& file, const std::string& part) {
+    std::ifstream f(file);
+    for (std::string line; std::getline(f, line);)
+        if (line.find(part) != std::string::npos) return true;
+    return false;
+}
+
+// The modem alone: what was not stored comes again at a growing interval, what
+// was stored does not, and another listing is not held up.
+void retry_interval() {
+    const fs::path dir = work_dir("interval");
+    const GreybeardConfig g = capture_config(dir);
+    std::mutex mu;
+    std::map<std::string, std::vector<Clock::time_point>> given;
+    std::string last;
+    GreybeardModem modem(g);
+    ModemDriver::Callbacks cb;
+    cb.on_decode = [&](const ModemDecode& d) {
+        std::lock_guard<std::mutex> lock(mu);
+        last = d.bytes;
+        given[d.bytes].push_back(Clock::now());
+    };
+    cb.stored = [&] {
+        std::lock_guard<std::mutex> lock(mu);
+        return last != "BAD";
+    };
+    const auto times = [&](const char* what) {
+        std::lock_guard<std::mutex> lock(mu);
+        return given[what];
+    };
+    modem.start(cb);
+    write_listing(dir / "cap", "20990101T000000Z", {"GOOD", "BAD"});
+    CHECK(wait_for([&] { return times("BAD").size() >= 2; }));
+    write_listing(dir / "cap", "20990101T000100Z", {"LATER"});
+    CHECK(wait_for([&] { return times("BAD").size() >= 5; }));
+    CHECK(has_line(g.state_file, "20990101T000100Z"));
+    CHECK(!has_line(g.state_file, "20990101T000000Z"));
+    CHECK(modem.problems().size() == 1);
+    modem.stop();
+    const auto bad = times("BAD");
+    const int least[] = {100, 200, 400, 400};
+    for (size_t i = 0; i < 4 && i + 1 < bad.size(); ++i) {
+        const auto gap = std::chrono::duration_cast<std::chrono::milliseconds>(bad[i + 1] - bad[i]).count();
+        std::cout << "try " << i + 2 << " after " << gap << " ms\n";
+        CHECK(gap >= least[i] - 1);
+    }
+    CHECK(times("GOOD").size() == 1);
+    CHECK(times("LATER").size() == 1);
+}
+
+// With the core: one health line for a listing the store never takes, no ack
+// sent again, and a new try after a restart.
+void capture_never_stored() {
+    const fs::path dir = work_dir("never");
+    const std::string db = (dir / "A.db").string();
+    const GreybeardConfig g = capture_config(dir);
+    const std::string good = encode(Frame{FrameType::Msg, "G-1", "B", "A", 'R', "IS STORED"});
+    const std::string bad = encode(Frame{FrameType::Msg, "N-1", "B", "A", 'R', "NEVER STORED"});
+    const std::string other = encode(Frame{FrameType::Msg, "G-2", "B", "A", 'R', "ANOTHER LISTING"});
+    const std::string listing = "20990101T000000Z.modems.json";
+    const auto row = [&](const char* id) {
+        return count_of(db, std::string("SELECT COUNT(*) FROM messages WHERE id = '") + id + "'");
+    };
+    const CoreConfig cc{"A", db, 3, 1, true};
+    {
+        Core core(cc, std::make_unique<GreybeardModem>(g));
+        core.set_services(test_services());
+        core.start();
+        release_emcon(core);
+        run_sql(db, "CREATE TRIGGER never BEFORE INSERT ON messages WHEN CAST(NEW.body AS TEXT) LIKE '%NEVER STORED%' "
+                    "BEGIN SELECT RAISE(ABORT, 'refused'); END");
+        write_listing(dir / "cap", "20990101T000000Z", {good, bad});
+        write_listing(dir / "cap", "20990101T000100Z", {other});
+        const auto health = [&] { return ApiServer::handle(core, "{\"cmd\":\"station_health\"}"); };
+        CHECK(wait_for([&] { return row("G-1") == 1 && row("G-2") == 1; }));
+        CHECK(wait_for([&] { return health().find(listing) != std::string::npos; }));
+        nap(1500);  // several tries
+        const std::string h = health();
+        CHECK(h.find(listing) != std::string::npos);
+        CHECK(h.find(listing) == h.rfind(listing));
+        CHECK(h.find("write(s) failed") == std::string::npos);
+        CHECK(!has_line(g.state_file, listing));
+        CHECK(has_line(g.state_file, "20990101T000100Z"));
+        CHECK(count_of(db, "SELECT COUNT(*) FROM events WHERE text LIKE 'duplicate from %'") == 0);
+        std::cout << "a listing never stored: " << (h.find(listing) != std::string::npos ? "shown" : "NOT SHOWN") << "\n";
+        core.stop();
+    }
+    run_sql(db, "DROP TRIGGER never");
+    Core again(cc, std::make_unique<GreybeardModem>(g));
+    again.set_services(test_services());
+    again.start();
+    CHECK(wait_for([&] { return row("N-1") == 1 && has_line(g.state_file, listing); }, 20000));
+    CHECK(row("G-1") == 1);
+    again.stop();
+}
+
 }  // namespace
 
 int main() {
-    for (auto* test : {emcon_under_a_lock, capture_under_a_lock, live_reception, send_done_and_ack, send_done_of_our_ack, line_and_command, nothing_waits_behind_traffic, committed_then_sent, operator_is_told}) {
+    for (auto* test : {emcon_under_a_lock, capture_under_a_lock, live_reception, send_done_and_ack, send_done_of_our_ack, line_and_command, nothing_waits_behind_traffic, committed_then_sent, operator_is_told, release_that_is_not_stored,
+                       retry_interval, capture_never_stored}) {
         try {
             test();
         } catch (const std::exception& e) {

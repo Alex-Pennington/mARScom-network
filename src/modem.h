@@ -5,6 +5,7 @@
 
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace pna {
 
@@ -29,6 +30,7 @@ struct ModemDecode {
     double rate_bps = 0, quality_db = 0;
     double start_unix = -1, end_unix = -1;  // the burst in the capture; -1 not known
     bool waveform_assumed = false;  // only the configured transmit waveform was available
+    bool again = false;             // given before and not stored then (Callbacks::stored)
 };
 
 class ModemDriver {
@@ -72,6 +74,11 @@ public:
     virtual bool send(const std::string& bytes) = 0;
     // Short text for status, e.g. "MS-DMT 127.0.0.1:4998/4999 600S".
     virtual std::string describe() const = 0;
+    // True for a modem that asks Callbacks::stored and gives again what was
+    // not stored: the core then leaves the telling to problems().
+    virtual bool gives_again() const { return false; }
+    // What of its own waits to be stored, for the operator. Never waits.
+    virtual std::vector<std::string> problems() const { return {}; }
     // A burst on_tx_written named has its final result (keyed, or refused):
     // a modem that writes burst files removes that one. Never called for a
     // burst whose result is unknown, which may still be settled from it.

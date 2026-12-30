@@ -27,10 +27,15 @@ void Core::start() {
     if (gk_) guarded("revoke at the start", [this] { gk_->revoke("all", "the station started again"); });
     ModemDriver::Callbacks cb;
     cb.on_rx = [this](const std::string& b) {
+        t_modem_tells = modem_->gives_again();
         if (!guarded("receive", [&] { handle_rx(b); })) rx_lost_ = true;
+        t_modem_tells = t_again = false;
     };
     cb.on_decode = [this](const ModemDecode& d) {
+        t_modem_tells = modem_->gives_again();
+        t_again = d.again;
         if (!guarded("decode", [&] { decode_in(d); })) rx_lost_ = true;
+        t_modem_tells = false;
     };
     cb.stored = [this] { return !rx_lost_.exchange(false); };
     cb.on_tx_done = [this](bool ok, const std::string& e) { guarded("send done", [&] { handle_tx_done(ok, e); }); };

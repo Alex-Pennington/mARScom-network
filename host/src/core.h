@@ -514,6 +514,7 @@ private:
         std::unique_lock<std::mutex> lock;
         bool open = false;
         bool traffic = false;
+        bool counted = false;  // a failure goes in store_failed_
         size_t acks = 0;   // acks_ and after_ at the start: a failed commit takes
         size_t after = 0;  // the later ones back
         int uncaught;

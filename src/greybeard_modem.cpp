@@ -434,6 +434,19 @@ void GreybeardModem::scan_captures() {
             if (!seen_.count(k)) todo.emplace(std::make_pair(n, k), i);
         }
     }
+    {
+        // A listing that is gone is told no more; one that waits is left alone.
+        std::lock_guard<std::mutex> g(mu_);
+        std::set<std::string> present;
+        for (auto& [nk, i] : todo) present.insert(nk.second);
+        for (auto it = stuck_.begin(); it != stuck_.end();)
+            it = present.count(it->first) ? std::next(it) : stuck_.erase(it);
+        const long long t = now_ms();
+        for (auto it = todo.begin(); it != todo.end();) {
+            const auto s = stuck_.find(it->first.second);
+            it = s != stuck_.end() && t < s->second.next_ms ? todo.erase(it) : std::next(it);
+        }
+    }
     for (auto& [nk, i] : todo)
         if (handle_listing(nk.second, nk.first, dirs[i], dirs)) mark_seen(nk.second);
 }
@@ -444,11 +457,20 @@ void GreybeardModem::append_state(const std::string& line) {
     f << line << "\n";
 }
 
+std::vector<std::string> GreybeardModem::problems() const {
+    std::lock_guard<std::mutex> g(mu_);
+    std::vector<std::string> out;
+    for (const auto& [key, s] : stuck_)
+        out.push_back("message store: capture " + s.name + " is not stored; it is tried again");
+    return out;
+}
+
 void GreybeardModem::mark_seen(const std::string& key) {
     {
         std::lock_guard<std::mutex> g(mu_);
         if (!seen_.insert(key).second) return;
         first_seen_ms_.erase(key);
+        stuck_.erase(key);
     }
     append_state(key);
 }
@@ -613,13 +635,30 @@ bool GreybeardModem::handle_listing(const std::string& key, const std::string& n
         }
         payloads.push_back(std::move(d));
     }
+    Stuck before;
+    bool again = false;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (auto s = stuck_.find(key); s != stuck_.end()) before = s->second, again = true;
+    }
+    bool all_stored = true;
     for (auto& p : payloads) {
-        if (p.bytes.empty()) continue;
+        if (p.bytes.empty() || before.taken.count(p.sha256)) continue;
+        p.again = again;
         if (cb_.on_decode) cb_.on_decode(p);
         if (cb_.on_rx) cb_.on_rx(p.bytes);
+        if (cb_.stored && !cb_.stored()) all_stored = false;
+        else before.taken.insert(p.sha256);
     }
-    // Not taken: the listing stays unseen and is read again.
-    if (!payloads.empty() && cb_.stored && !cb_.stored()) return false;
+    // Not taken: the listing stays unseen and is read again, later.
+    if (!all_stored) {
+        before.name = name;
+        before.wait_ms = before.wait_ms ? std::min<long long>(before.wait_ms * 2, cfg_.retry_max_ms) : cfg_.retry_first_ms;
+        before.next_ms = now_ms() + before.wait_ms;
+        std::lock_guard<std::mutex> g(mu_);
+        stuck_[key] = std::move(before);
+        return false;
+    }
     if (listed == 0) event(name + " lists no payload files");
     return true;
 }

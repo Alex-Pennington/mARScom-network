@@ -195,6 +195,7 @@ void Core::handle_rx(const std::string& bytes, bool from_sis) {
         if (duplicate) {
             if (passive) continue;  // preserve the live frame ACK's state
             if (!live_copy(f.id, f.src, f.dst, f.prec, f.body, "received")) continue;
+            if (t_again) continue;  // stored at an earlier try, and answered then
             log(f.id, to_all ? "heard the broadcast from " + f.src + " again"
                              : "duplicate from " + f.src + ", acking again");
         } else {

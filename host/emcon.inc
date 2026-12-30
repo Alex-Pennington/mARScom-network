@@ -80,7 +80,16 @@ bool Core::release_emcon(const std::string& prepare_id, EmconAsk* now) {
         if (now) *now = std::move(a);
         return false;
     }
-    store_.set_flag("emcon", false);
+    // Only a stored release lets anything go. mu_ is held from the memory flag
+    // going off to the commit, and every reader of it takes mu_: nobody sees
+    // "off" for a release that is not stored.
+    try {
+        store_.set_flag("emcon", false);
+        g.commit();
+    } catch (const std::exception& e) {
+        emcon_.turn_on();  // a new period: the y just given releases nothing later
+        throw std::runtime_error(std::string("EMCON stays on: the release could not be stored (") + e.what() + ")");
+    }
     emcon_unwritten_ = false;
     wake_loopback_locked();
     log("", "EMCON off: released by the operator; " + std::to_string(a.waiting()) + " message(s) waited");
