@@ -459,6 +459,7 @@ private:
                       const SendOpts& options, const std::function<std::string()>& render);
     void loop();
     void wake_loopback_locked();  // caller holds mu_
+    bool rx_quiet_piece(const std::string& bytes);  // caller holds mu_
     void handle_rx(const std::string& bytes, bool from_sis = false);
     void decode_in(const ModemDecode& d);
     // link = controller: one S_UNIDATA_INDICATION, one decoded bare 110A burst

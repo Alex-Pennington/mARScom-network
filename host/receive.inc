@@ -24,6 +24,33 @@ void Core::sis_in(const SisIndication& in) {
         guarded("receive", [&] { handle_rx(d.bytes, true); });
 }
 
+// Takes the piece and returns true when it only adds to a frame that is not all
+// in yet: then nothing is stored, sent or told for it. Otherwise nothing is
+// touched. Caller holds mu_.
+bool Core::rx_quiet_piece(const std::string& bytes) {
+    const auto self = std::this_thread::get_id();
+    if (pending_sha_.count(self)) return false;  // a decode's bytes are a whole burst
+    FrameParser look = parser_;
+    if (!look.feed(bytes).empty() || !look.take_garbled().empty() || !look.take_loose().empty() ||
+        look.dropped() != parser_.dropped())
+        return false;
+    const auto late = pending_late_.find(self);
+    const auto service = pending_service_.find(self);
+    const std::string svc = service != pending_service_.end() ? service->second : cfg_.rx_service;
+    const bool passive = sis_link();
+    if (!loose_.empty() && (loose_service_ != svc || loose_passive_ != passive)) return false;
+    if (!bytes.empty() && !passive && !(late != pending_late_.end() && late->second))
+        last_air_ = std::chrono::steady_clock::now();
+    parser_ = std::move(look);
+    if (late != pending_late_.end()) pending_late_.erase(late);
+    if (service != pending_service_.end()) pending_service_.erase(service);
+    loose_passive_ = passive;
+    rx_service_ = loose_service_ = svc;
+    rx_sha_.clear();
+    loose_sha_.clear();
+    return true;
+}
+
 void Core::handle_rx(const std::string& bytes, bool from_sis) {
     raw_rx(bytes);
     // An instant loopback port feeds seven-byte fragments. Buffer incomplete
@@ -50,6 +77,14 @@ void Core::handle_rx(const std::string& bytes, bool from_sis) {
             for (auto& a : pending) a->ready.notify_all();
         }
     } notify;
+    // A link that gives bytes in pieces mostly completes nothing with one: there
+    // is nothing to store, so mu_ is enough and no turn is taken. The look is on
+    // a copy of the parser; a piece that completes something is left as it was
+    // and read again in the turn.
+    if (!streaming && !from_sis) {
+        std::lock_guard<std::mutex> look(mu_);
+        if (rx_quiet_piece(bytes)) return;
+    }
     StoreTurn g(*this, Turn::traffic);
     // The air heard now restarts the gap; a late decode's bytes do not (kLateDecodeS).
     bool late = false;

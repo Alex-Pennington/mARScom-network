@@ -52,6 +52,36 @@ Refs #4. Verification is incomplete: read "Not run" before merging.
 - An ALE host with no message core does not revoke standing permissions on EMCON.
 - gale-web can list the new refusal text with its lost-question texts.
 
+
+## 2026-12-30: a database lock loses nothing (#27), worker `store-lock-c9`
+
+- Changed, here and in mARScom-apps branch `fix/store-lock-c9`, on top of `fix/emcon-held-c9`:
+  - EMCON on sends gale-key its revoke without a wait for the database, also on a repeated order.
+  - A capture counts as taken only once the store has it.
+  - No thread waits for another connection's lock while it holds the core's lock. Received and sent
+    traffic waits until the core stops. An operator's command gives up after 3 s with nothing done.
+    A key order and the loop try once. Log lines are kept and written later.
+  - `station_health` names traffic that waits, and a failed write, under `health.problems`.
+  - A release of EMCON that the store does not take leaves the station in EMCON.
+  - A capture listing with a payload the store does not take is tried again, from 5 s doubled to
+    10 min, has one health line, and sends no ACK again. A restart tries it at once.
+  - One lock order: the core's lock, the station book's lock, the store's write lock. A turn
+    takes all three or none. Before, a turn that held the write lock read the book, a book write
+    that held the book's lock waited for the write lock, and the write was refused after 2 s.
+    What a turn defers (book entries, clear bytes) runs with no core lock held.
+  - A received piece that completes nothing takes the core's lock only, no transaction. A link
+    that gives bytes in pieces made about 4 million transactions in one `test_parts` run, and
+    the rally drain took 28 s where candidate 8 takes 16 s.
+- Verified on Munin: candidate 8 assembled with these branches, `ctest --test-dir core-build -j 4`,
+  83 of 83 passed.
+- Not covered:
+  - A commit on a disk that stands still is still made under the core's lock.
+  - A live burst that still waits when the core stops is lost.
+  - Loose text held for its quiet time is in memory only.
+  - A command of several writes can end part done, as before.
+  - gale-term waits 1 s for a reply, less than the 3 s of an operator's command.
+- Next: merge `fix/emcon-held-c9` first or with this branch. No issue filed.
+
 ## 2026-12-30
 
 Session `slow-tests-c9`, a worker of `tyr-marscom-orchestrator-1228-1336`.
@@ -108,3 +138,4 @@ branches. Slowness: `CPUQuota=30%` (10% for `test_gale_key`), or `SLOW_MS=200` t
   - A command of several writes can end part done, as before.
   - gale-term waits 1 s for a reply, less than the 3 s of an operator's command.
 - Next: merge `fix/emcon-held-c9` first or with this branch. No issue filed.
+
