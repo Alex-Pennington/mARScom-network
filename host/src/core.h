@@ -505,6 +505,14 @@ private:
     };
     // Below the screen's request limit (mARScom-web REQUEST_TIMEOUT_MS, 5 s).
     static constexpr std::chrono::seconds kOperatorWait{3};
+    // The one lock order of the core: mu_, then the station book's lock
+    // (Ops::mu_), then the store's write lock. The write lock is always taken
+    // last. A turn reads the book while it holds the write lock, and a book
+    // write holds the book's lock while it waits for the write lock: a turn
+    // that had the write lock first would wait for that writer, and the writer
+    // for the turn. So a turn takes all three or none, and waits for none of
+    // the two locks while it holds mu_. No other mutex a turn takes is held by
+    // a writer of another connection.
     struct StoreTurn {
         StoreTurn(Core& core, Turn turn);
         ~StoreTurn() noexcept(false);  // commits, then lets mu_ go
@@ -512,6 +520,7 @@ private:
         void commit();  // ends the store's part; mu_ stays held
         Core& c;
         std::unique_lock<std::mutex> lock;
+        std::unique_lock<std::recursive_mutex> book;  // let go before mu_
         bool open = false;
         bool traffic = false;
         bool counted = false;  // a failure goes in store_failed_
@@ -521,10 +530,11 @@ private:
     };
     using Lines = std::vector<std::pair<std::string, std::string>>;  // log lines: msg id, text
     // A write of another connection (the station book, the clear bytes) would
-    // wait for this thread's own transaction: it runs after the commit, when
-    // the lock is free (else the loop runs it). Caller holds mu_.
+    // wait for this thread's own transaction: it runs after the commit, and
+    // with mu_ let go, so no wait for the write lock is under it (what is
+    // queued outside a turn is run by the loop). Caller holds mu_.
     void after_commit(std::function<Lines()> f);
-    void run_after();  // caller holds mu_, no turn open
+    void run_after();  // caller holds no lock
     void say(const Lines& lines);  // caller holds mu_
     std::atomic<int64_t> waiting_since_s_{0};  // steady clock: since when traffic waits; 0: none
     std::atomic<int> store_failed_{0};         // writes given up or refused since the start

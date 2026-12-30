@@ -18,6 +18,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -707,11 +708,135 @@ void capture_never_stored() {
     again.stop();
 }
 
+// The station book writes on its own connection while the core's turns read it.
+// Neither may wait for the other with its own lock held: not one of 500 writes
+// is refused, and no traffic is lost.
+void book_writes_while_traffic_runs() {
+    const fs::path dir = work_dir("book");
+    const std::string db = (dir / "A.db").string();
+    auto m = std::make_unique<Quiet>();
+    Quiet& modem = *m;
+    Core core(CoreConfig{"A", db, 3, 1, true}, std::move(m));
+    core.set_services(test_services());
+    auto ops = std::make_shared<Ops>("A", db);
+    core.set_ops(ops);
+    core.start();
+    release_emcon(core);
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> sent{0}, not_taken{0};
+    std::thread traffic([&] {
+        for (int i = 0; !stop; ++i) {
+            ModemDecode d;
+            d.bytes = encode(Frame{FrameType::Msg, "R-" + std::to_string(i), "B", "A", 'R', "WHILE THE BOOK IS WRITTEN"});
+            d.live = true;
+            modem.cb.on_decode(d);
+            modem.cb.on_rx(d.bytes);
+            std::string err;
+            try {
+                if (core.submit("B", 'R', "BUSY " + std::to_string(i), &err, SendOpts::in("mars", "")).empty()) ++not_taken;
+            } catch (const std::exception&) {
+                ++not_taken;
+            }
+            ++sent;
+        }
+    });
+    CHECK(wait_for([&] { return sent > 0; }));
+    int refused = 0;
+    // At least 500 writes, and on while the traffic has not had its share.
+    for (int i = 0; (i < 500 || sent < 50) && !refused; ++i) {
+        BookEntry e;
+        e.name = "N" + std::to_string(i % 500);
+        e.kind = "station";
+        e.world = "mars";
+        std::string why;
+        try {
+            if (!ops->book_put(e, &why)) ++refused;
+        } catch (const std::exception& x) {
+            why = x.what();
+            ++refused;
+        }
+        nap(1);  // a gap, as between two commands of the screen
+        if (refused) std::cout << "write " << i << " refused: " << why << "\n";
+    }
+    stop = true;
+    traffic.join();
+    std::cout << "book writes while traffic runs: " << refused << " refused, " << not_taken << " of " << sent
+              << " messages not taken\n";
+    CHECK(refused == 0);
+    CHECK(not_taken == 0);
+    CHECK(count_of(db, "SELECT COUNT(*) FROM events WHERE text LIKE '%write(s) failed%'") == 0);
+    core.stop();
+}
+
+// An import of a large book holds the book and the write lock in one piece.
+// Traffic waits for it, is stored after it, and is not starved; EMCON on is
+// answered at any time.
+void traffic_around_a_large_import() {
+    const fs::path dir = work_dir("import");
+    const std::string db = (dir / "A.db").string();
+    auto m = std::make_unique<Quiet>();
+    Quiet& modem = *m;
+    Core core(CoreConfig{"A", db, 3, 1, true}, std::move(m));
+    core.set_services(test_services());
+    auto ops = std::make_shared<Ops>("A", db);
+    core.set_ops(ops);
+    core.start();
+    release_emcon(core);
+
+    std::string csv = "name,kind,service\n";
+    for (int i = 0; i < 20000; ++i) csv += "M" + std::to_string(i) + ",station,mars\n";
+
+    std::atomic<bool> stop{false}, imported{false};
+    std::atomic<int> sent{0};
+    std::atomic<long> worst{0};
+    std::thread traffic([&] {
+        for (int i = 0; !stop; ++i) {
+            ModemDecode d;
+            d.bytes = encode(Frame{FrameType::Msg, "I-" + std::to_string(i), "B", "A", 'R', "DURING AN IMPORT"});
+            d.live = true;
+            const auto t = Clock::now();
+            modem.cb.on_decode(d);
+            modem.cb.on_rx(d.bytes);
+            worst = std::max(worst.load(), ms_since(t));
+            ++sent;
+            nap(5);
+        }
+    });
+    CHECK(wait_for([&] { return sent > 0; }));
+    int rows = 0;
+    long took = 0, emcon = 0;
+    bool during = false;
+    std::thread import([&] {
+        const auto t = Clock::now();
+        rows = ops->book_import(csv, "test", nullptr, nullptr, "mars");
+        took = ms_since(t);
+        imported = true;
+    });
+    nap(100);
+    const auto t = Clock::now();
+    core.emcon_on();
+    emcon = ms_since(t);
+    during = !imported;
+    import.join();
+    const int at_end = sent;
+    CHECK(wait_for([&] { return sent >= at_end + 20; }));
+    stop = true;
+    traffic.join();
+    std::cout << "an import of " << rows << " entries took " << took << " ms; EMCON on answered in " << emcon << " ms"
+              << (during ? " during it" : " after it") << "; " << sent << " frames, the longest wait " << worst << " ms\n";
+    CHECK(rows == 20000);
+    CHECK(count_of(db, "SELECT COUNT(*) FROM messages WHERE id LIKE 'I-%'") == sent);
+    core.stop();
+}
+
 }  // namespace
 
 int main() {
     for (auto* test : {emcon_under_a_lock, capture_under_a_lock, live_reception, send_done_and_ack, send_done_of_our_ack, line_and_command, nothing_waits_behind_traffic, committed_then_sent, operator_is_told, release_that_is_not_stored,
-                       retry_interval, capture_never_stored}) {
+                       retry_interval, capture_never_stored,
+                       book_writes_while_traffic_runs,
+                       traffic_around_a_large_import}) {
         try {
             test();
         } catch (const std::exception& e) {

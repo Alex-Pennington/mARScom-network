@@ -64,6 +64,10 @@ Refs #4. Verification is incomplete: read "Not run" before merging.
   - A release of EMCON that the store does not take leaves the station in EMCON.
   - A capture listing with a payload the store does not take is tried again, from 5 s doubled to
     10 min, has one health line, and sends no ACK again. A restart tries it at once.
+  - One lock order: the core's lock, the station book's lock, the store's write lock. A turn
+    takes all three or none. Before, a turn that held the write lock read the book, a book write
+    that held the book's lock waited for the write lock, and the write was refused after 2 s.
+    What a turn defers (book entries, clear bytes) runs with no core lock held.
 - Verified on Munin: candidate 8 assembled with these branches, `ctest --test-dir core-build -j 4`,
   83 of 83 passed.
 - Not covered:

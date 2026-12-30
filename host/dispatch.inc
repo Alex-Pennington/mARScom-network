@@ -82,11 +82,11 @@ std::optional<Store::ReceptionRow> Core::reception(const std::string& id) {
 }
 
 void Core::tick() {
+    run_after();  // no lock held
     {
         // What is not in the store is done at every pass, also while the store is busy.
         std::lock_guard<std::mutex> g(mu_);
         write_waiting();
-        run_after();
         if (link_) {
             // Log when the clock source changes, so the log shows when message
             // times stopped (or started) coming from WWV.
