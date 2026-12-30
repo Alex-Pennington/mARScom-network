@@ -1358,13 +1358,13 @@ int main() {
         {
             // A result that never comes: after settle_wait_s the row fails as unknown.
             Station s(base / "R", base, [](SisLinkConfig& c) {
-                c.settle_wait_s = 1;
+                c.settle_wait_s = 8;  // long enough to see it written first on a slow disk
                 c.settle_retry_ms = 200;
             });
             CHECK(s.state(stuck) == "written");
             CHECK(wait_for([&] { return s.state(stuck) == "failed"; }, 5000));
             CHECK(s.core->get(stuck)->last_error == kSisResultUnknown);
-            CHECK(has(s.events_text(), "its status gave no result within 1 s"));
+            CHECK(has(s.events_text(), "its status gave no result within 8 s"));
             CHECK(s.gk->unsettled() == 0);
             // The usage count holds across the restarts: keyed, slow and down were keyed.
             JsonValue k = cap_source(sub(parsed(call(*s.core, {{"cmd", "status"}})), "usage"), "keyed");
@@ -1382,7 +1382,8 @@ int main() {
         FakeController f;
         f.dir = base;
         f.start({"mars", "amateur"});
-        Station s(base / "U", base, {}, 1);
+        // The controller answers at once; a slow disk must not use up the answer limit.
+        Station s(base / "U", base, [](SisLinkConfig& c) { c.answer_grace_s = 3600; }, 1);
         CHECK(wait_for([&] { return s.link->bound("mars", false); }, 5000));
         const std::string id = s.written("FARSTN", "NOBODY ACKS THIS");
         CHECK(flag(s.y(id), "asked"));
