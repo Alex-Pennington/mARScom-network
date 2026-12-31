@@ -952,10 +952,18 @@ bool GaleKey::take_ale_call(const std::string& prepare_id, Held& out, std::strin
 }
 
 namespace {
-// The kinds a confirm takes: "step", "ale_call", or "" for air and standing.
-std::string confirm_kind(const std::string& kind) { return kind == "step" || kind == "ale_call" ? kind : std::string(); }
-const char* confirm_call(const std::string& kind) {
-    return kind == "step" ? "step_confirm" : kind == "ale_call" ? "ale_call_confirm" : "key_confirm";
+bool order_kind(const std::string& kind) { return kind == "retransmit" || kind == "roundtrip_start"; }
+// The kinds a confirm takes: "step", "ale_call", an order's own, or "" for air and standing.
+std::string confirm_kind(const std::string& kind) {
+    return kind == "step" || kind == "ale_call" || order_kind(kind) ? kind : std::string();
+}
+std::string confirm_call(const std::string& kind) {
+    return kind == "step" ? "step_confirm" : kind == "ale_call" ? "ale_call_confirm"
+                                                                : order_kind(kind) ? kind : "key_confirm";
+}
+std::string dialog_of(const std::string& kind) {
+    return kind == "step" ? "a step's dialog" : kind == "ale_call" ? "an ALE call's dialog"
+                          : order_kind(kind) ? "a " + kind + " dialog" : "";
 }
 }  // namespace
 
@@ -976,8 +984,8 @@ bool GaleKey::take_kind(const std::string& prepare_id, const std::string& want, 
             const std::string with = std::string(": confirm it with ") + confirm_call(have);
             *error = want == "step"       ? "that is not a step's dialog" + with
                      : want == "ale_call" ? "that is not an ALE call's dialog" + with
-                     : have == "step"     ? "that is a step's dialog" + with
-                                          : "that is an ALE call's dialog" + with;
+                     : order_kind(want)   ? "that is not a " + want + " dialog" + with
+                                          : "that is " + dialog_of(have) + with;
         }
         return false;
     }
@@ -1010,6 +1018,33 @@ bool GaleKey::cancel(const std::string& prepare_id, bool unanswered) {
     if (unanswered) gone(it->second, "the operator answered n");
     held_.erase(it);
     return true;
+}
+
+std::string GaleKey::hold_order(const std::string& order, const std::string& binding, uint64_t period,
+                                 int* expires_s) {
+    TellGone tg{*this};
+    std::lock_guard<std::mutex> g(mu_);
+    drop_expired();
+    if (!order_kind(order) || period != emcon_period_) return "";
+    Held h;
+    h.kind = order;
+    h.phrase = binding;
+    h.emcon = period;
+    h.conn = KeyConnection::current();
+    for (auto x = held_.begin(); x != held_.end();) {
+        if (x->second.kind == order && x->second.conn == h.conn) x = held_.erase(x);
+        else ++x;
+    }
+    h.id = new_id("OQ-");
+    h.at = clock_();
+    h.until = h.at + kGaleKeyTokenS;
+    if (expires_s) *expires_s = static_cast<int>(kGaleKeyTokenS);
+    held_[h.id] = h;
+    return h.id;
+}
+
+bool GaleKey::take_order(const std::string& order, const std::string& prepare_id, Held& out, std::string* error) {
+    return take_kind(prepare_id, order, out, error);
 }
 
 double GaleKey::now() {

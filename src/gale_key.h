@@ -374,12 +374,14 @@ public:
     // A token held against one y dialog. The token never leaves this object.
     struct Held {
         std::string id;     // the prepare_id the kiosk holds
-        std::string kind;   // "air" (one burst), "standing" (a mode), "step" (a station step) or
-                            // "ale_call" (the operator's ALE call: the core's own y, no token)
+        std::string kind;   // "air" (one burst), "standing" (a mode), "step" (a station step),
+                            // "ale_call" (the operator's ALE call: the core's own y, no token), or
+                            // "retransmit" and "roundtrip_start" (an order's y, the core's own too)
         KeyItem item;       // air
         std::string wav, sha256;  // air: the WAV gale-key bound the token to, and its bytes' sha256
         std::string mode, service;  // standing; service also for a step
-        std::string step, phrase;   // step: which, and the typed answer its prepare asked for
+        std::string step, phrase;   // step: which, and the typed answer its prepare asked for.
+                                    // An order: phrase is what its question named
         double at = 0, until = 0;
         unsigned long long conn = 0;  // the connection that opened it (KeyConnection)
         std::string token;
@@ -437,13 +439,23 @@ public:
     using Unanswered = std::function<void(const KeyItem& item, const std::string& why)>;
     void set_unanswered(Unanswered f);
 
+    // The y of an order that names no burst: `order` is "retransmit" or
+    // "roundtrip_start", and binding what the question named. No token: the y
+    // is the core's own. Bound to this thread's connection, for
+    // kGaleKeyTokenS; an older question of the same order held on the same
+    // connection is dropped. Returns the prepare_id ("OQ-...") and *expires_s;
+    // "" and nothing held when EMCON was ordered since period.
+    std::string hold_order(const std::string& order, const std::string& binding, uint64_t period, int* expires_s);
+    // take for an order's y: the same rules as take, only for kind `order`.
+    bool take_order(const std::string& order, const std::string& prepare_id, Held& out, std::string* error);
+
     // ---- EMCON and the y dialogs. A y answers a question asked since the last
     // EMCON; an older one never keys.
     //
     // The count of EMCON orders: read it where a question begins.
     uint64_t emcon_period();
     // EMCON was ordered: every held token that can lead to a transmission is
-    // dropped (air, standing, ALE call, the steps bench, first_on_air and
+    // dropped (air, standing, ALE call, an order, the steps bench, first_on_air and
     // ale_answer) and no question begun before now is held or sent. Memory
     // only: it waits for neither the disk nor the controller.
     void drop_for_emcon();

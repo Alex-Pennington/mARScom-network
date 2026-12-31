@@ -89,11 +89,19 @@ std::map<std::string, std::string> form_defaults(pna::Core& core, const std::str
     return out;
 }
 
-bool no_freq(const std::string& s) { return s.find("khz") == std::string::npos && s.find("7102") == std::string::npos; }
+// True when a number in the text starts with these digits. Digits inside a longer number do not count: a clock value
+// such as 17987102xx holds 7102 for some seconds, and the test then failed by the time of day.
+bool starts_number(const std::string& s, const std::string& digits) {
+    for (size_t at = s.find(digits); at != std::string::npos; at = s.find(digits, at + 1))
+        if (at == 0 || ((s[at - 1] < '0' || s[at - 1] > '9') && s[at - 1] != '.')) return true;
+    return false;
+}
+bool no_freq(const std::string& s) { return s.find("khz") == std::string::npos && !starts_number(s, "7102"); }
 
 }  // namespace
 
 int main() {
+    CHECK(no_freq(R"({"at":1798710250})") && !no_freq(R"({"dial":7102.5})") && !no_freq(R"({"dial":7102500})"));
     Scratch s("pna_svc_s2");
     const fs::path tables = s.dir / "tables", gale = s.dir / "gale";
     fs::create_directories(tables);
