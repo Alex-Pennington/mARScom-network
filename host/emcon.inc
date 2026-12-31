@@ -1,10 +1,38 @@
+GaleKey& Core::orders() {
+    if (gk_) return *gk_;
+    std::lock_guard<std::mutex> g(orders_mu_);
+    if (!orders_) orders_ = std::make_unique<GaleKey>(nullptr, "");
+    return *orders_;
+}
+
+GaleKey* Core::orders_made() {
+    if (gk_) return gk_.get();
+    std::lock_guard<std::mutex> g(orders_mu_);
+    return orders_.get();
+}
+
+std::unique_ptr<GaleKey::Sending> Core::answer_order(const std::string& order, const std::string& prepare_id,
+                                                     const std::string& binding, std::string* error) {
+    GaleKey& q = orders();
+    GaleKey::Held h;
+    if (!q.take_order(order, prepare_id, h, error)) return nullptr;
+    if (h.phrase != binding) {
+        *error = "that question named something else: ask again";
+        return nullptr;
+    }
+    auto sending = std::make_unique<GaleKey::Sending>(q, h.emcon);
+    if (sending->ok()) return sending;
+    *error = kEmconSince;
+    return nullptr;
+}
+
 void Core::emcon_on() {
     bool newly;
     {
         std::lock_guard<std::mutex> g(mu_);
         // Every y asked before this order is void, also when EMCON was on
         // already. Under mu_, so no release comes between; memory only.
-        if (gk_) gk_->drop_for_emcon();
+        if (GaleKey* q = orders_made()) q->drop_for_emcon();
         newly = emcon_.turn_on();
         if (newly) emcon_unwritten_ = true;
     }
@@ -76,7 +104,8 @@ bool Core::release_emcon(const std::string& prepare_id, EmconAsk* now) {
     StoreTurn g(*this, Turn::operate);
     EmconAsk a = emcon_facts_locked(std::move(modes));
     // A request confirmed before the EMCON is still going out: not yet.
-    if ((gk_ && gk_->sending()) || !emcon_.release(prepare_id, a)) {
+    GaleKey* q = orders_made();
+    if ((q && q->sending()) || !emcon_.release(prepare_id, a)) {
         if (now) *now = std::move(a);
         return false;
     }
