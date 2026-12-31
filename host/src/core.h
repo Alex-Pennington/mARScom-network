@@ -199,6 +199,10 @@ public:
     // with nothing stored, when the store refuses. No batch: does nothing.
     void batch_commit();
     void batch_drop();  // what the batch holds is gone, never stored
+    // The same for a part of it: what was submitted since the mark is gone.
+    using BatchMark = std::pair<size_t, size_t>;
+    BatchMark batch_mark() const;
+    void batch_drop_since(const BatchMark& m);
 
     // The one route function (route.h), with this station's tables and book.
     Route route_for(const std::string& service, const std::string& to, const std::string& channel = "",

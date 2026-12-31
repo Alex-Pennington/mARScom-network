@@ -120,6 +120,18 @@ void Core::batch_drop() {
     if (Batch* b = batch()) b->open = false;
 }
 
+Core::BatchMark Core::batch_mark() const {
+    const Batch* b = batch();
+    return b ? BatchMark{b->writes.size(), b->told.size()} : BatchMark{};
+}
+
+void Core::batch_drop_since(const BatchMark& m) {
+    if (Batch* b = batch()) {
+        b->writes.resize(m.first);
+        b->told.resize(m.second);
+    }
+}
+
 std::string Core::submit(const std::string& to, char prec, const std::string& body, std::string* error,
                          const SendOpts& o) {
     return admit(to, prec, body, error, o, {});

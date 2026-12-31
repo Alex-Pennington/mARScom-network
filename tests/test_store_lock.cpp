@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -869,10 +870,16 @@ struct Middle {
     std::string db;
     int at = 0;  // the message ids given out when the lock is taken; 0: not armed
     std::unique_ptr<Lock> lock;
+    std::function<void()> instead;  // when set: done there, in place of the lock
+    bool reached = false;
     int ids() const { return std::max(0, count_of(db, "SELECT value FROM meta WHERE key = 'seq'")); }
     static int commit(void* self, sqlite3*, const char*, int) {
         auto* m = static_cast<Middle*>(self);
-        if (m->at && !m->lock && m->ids() >= m->at) m->lock = std::make_unique<Lock>(m->db);
+        if (m->at && !m->reached && m->ids() >= m->at) {
+            m->reached = true;
+            if (m->instead) m->instead();
+            else m->lock = std::make_unique<Lock>(m->db);
+        }
         return SQLITE_OK;
     }
 };
@@ -889,7 +896,10 @@ void refused_in_the_middle() {
     Quiet* modem = radio.get();
     g_opened.clear();
     sqlite3_auto_extension(reinterpret_cast<void (*)()>(opened));
-    Core core(CoreConfig{"NCS-A", mid.db, 3, 1, true}, std::move(radio));
+    CoreConfig config{"NCS-A", mid.db, 3, 1, true};
+    // The amateur address, for the sections case; written before it is read.
+    config.own_address_files["amateur"] = (dir / "amateur_address.txt").string();
+    Core core(config, std::move(radio));
     sqlite3_cancel_auto_extension(reinterpret_cast<void (*)()>(opened));
     CHECK(!g_opened.empty());
     for (auto* db : g_opened) sqlite3_wal_hook(db, Middle::commit, &mid);
@@ -933,12 +943,13 @@ void refused_in_the_middle() {
     // The reply of one request, the lock taken after its k-th id (0: never).
     const auto ask = [&](const std::string& line, int k) {
         mid.at = k ? mid.ids() + k : 0;
+        mid.reached = false;
         const auto t0 = Clock::now();
         const std::string reply = ApiServer::handle(core, line);
-        const bool locked = static_cast<bool>(mid.lock);
+        const bool reached = mid.reached;
         mid.at = 0;
         mid.lock.reset();
-        CHECK(locked == (k != 0));
+        CHECK(reached == (k != 0));
         JsonValue v;
         CHECK(parse_json(reply, v));
         Answer a;
@@ -1041,6 +1052,128 @@ void refused_in_the_middle() {
     CHECK(waiting() == 2);
     a = ask(queue_send, 0);
     CHECK(a.ok && out() - before == 2 && waiting() == 0);
+    std::cout << "\n";
+
+    // A later message refused for another reason than a lock.
+    core.emcon_on();
+    const auto to_only = [&](const std::string& dst, int since) {
+        return count_of(mid.db, "SELECT COUNT(*) FROM messages WHERE direction = 'out' AND dst <> '" + dst +
+                                    "' AND rowid > " + std::to_string(since));
+    };
+    const auto last_row = [&] { return count_of(mid.db, "SELECT COALESCE(MAX(rowid), 0) FROM messages"); };
+    const auto book_group = [&](const std::string& members) {
+        const std::string r = ApiServer::handle(core, "{\"cmd\":\"book_put\",\"world\":\"mars\",\"name\":\"SELF\","
+                                                      "\"kind\":\"collective\",\"members\":\"" + members + "\"}");
+        CHECK(r.find("\"ok\":true") != std::string::npos);
+    };
+    // For its content: the group's last member is this station.
+    book_group("STA-B,STA-C,NCS-A");
+    const std::string to_self =
+        "{\"cmd\":\"send\",\"service\":\"mars\",\"to\":\"SELF\",\"body\":\"REFUSED AT THE LAST\"}";
+    before = out();
+    a = ask(to_self, 0);
+    told("group send, last refused", before);
+    CHECK(!a.ok && a.error.find("this station") != std::string::npos);
+    CHECK(out() == before);
+    book_group("STA-B,STA-C");
+    a = ask(to_self, 0);
+    told("second try", before);
+    CHECK(a.ok && out() - before == 2);
+    CHECK(count_of(mid.db, "SELECT COUNT(DISTINCT dst) FROM messages WHERE CAST(body AS TEXT) = 'REFUSED AT THE LAST'") == 2);
+
+    // Refused after the k-th message: the tables of the services are gone for
+    // the rest of the call, so the core refuses what it has not yet taken.
+    mid.instead = [&] { core.set_services(nullptr); };
+    const auto restore = [&] { core.set_services(test_services()); };
+
+    // Sections of one long message (208.e). The amateur table here says ACP as
+    // written (module null), which cuts a long message into sections.
+    const fs::path tables = dir / "services";
+    fs::create_directories(tables);
+    for (auto& e : fs::directory_iterator(test_services_dir())) {
+        std::ifstream in(e.path());
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (e.path().filename() == "amateur.json") {
+            const size_t at = text.find("\"messages\": {");
+            CHECK(at != std::string::npos);
+            if (at != std::string::npos) text.insert(text.find('{', at) + 1, "\"module\": null, ");
+        }
+        const fs::path to = tables / e.path().filename();
+        std::ofstream(to) << text;
+        fs::permissions(to, fs::perms::owner_read | fs::perms::owner_write | fs::perms::group_read | fs::perms::others_read);
+    }
+    Services::Options options;
+    options.require_root = false;
+    std::vector<std::string> not_taken;
+    const std::shared_ptr<const Services> paged = Services::load(tables.string(), options, &not_taken);
+    CHECK(paged && not_taken.empty());
+    core.set_services(paged);
+    std::ofstream(dir / "amateur_address.txt") << "NCSA\n";
+    std::string lines;
+    for (int i = 0; i < 250; ++i) lines += "ALFA BRAVO CHARLIE DELTA ECHO FOXTROT\\n";
+    for (const std::string cmd : {"send_acp127", "send_acp126"}) {
+        const std::string head = cmd == "send_acp127"
+                                     ? "\"routing\":\"RXAAAA\",\"originator_ri\":\"RXCCCC\",\"from\":\"NCS-A\",\"to\":\"STA-B\""
+                                     : std::string("\"calls\":\"STAB\",\"station\":\"NCSA\"");
+        const std::string line = "{\"cmd\":\"" + cmd + "\",\"service\":\"amateur\",\"to_station\":\"STA-B\"," + head +
+                                 ",\"channel\":\"QXA\",\"text\":\"" + lines + "\"}";
+        before = out();
+        a = ask(line, 1);
+        core.set_services(paged);
+        told(cmd + ", a later section refused", before);
+        CHECK(!a.ok && !a.error.empty());
+        CHECK(out() == before);
+        a = ask(line, 0);
+        told("second try", before);
+        CHECK(a.ok && out() - before >= 2);
+    }
+    restore();
+
+    // send_in_parts, one station: the answer is per station, and says none.
+    keys::Tape tape;
+    CHECK(keys::make_tape("U", now - now % 86400, 31, 24, now, tape, &err));
+    std::string tape_text;
+    for (char c : keys::format_tape(tape)) tape_text += c == '\n' ? std::string("\\n") : std::string(1, c);
+    const std::string seal =
+        "{\"cmd\":\"tape_seal\",\"service\":\"mars\",\"to\":\"STA-B\",\"send\":\"Y\",\"text\":\"" + tape_text + "\"}";
+    before = out();
+    a = ask(seal, 1);
+    restore();
+    told("tape_seal, a later part refused", before);
+    CHECK(a.ok);
+    CHECK(out() == before);
+    a = ask(seal, 0);
+    told("second try", before);
+    CHECK(a.ok && out() - before == 3);
+
+    // Several stations: the one that is whole stays, the others get nothing.
+    int since = last_row();
+    before = out();
+    a = ask(net_tape, 4);
+    restore();
+    told("net_tape, a later part refused", before);
+    CHECK(a.ok && out() - before == 3 && to_only("STA-B", since) == 0);
+
+    // A bundle of more than one part to each station.
+    for (int i = 0; i < 120; ++i) {
+        const std::string n = "STA-" + std::to_string(100 + i);
+        CHECK(ApiServer::handle(core, "{\"cmd\":\"book_put\",\"world\":\"mars\",\"name\":\"" + n +
+                                          "\",\"call\":\"" + n + "\",\"note\":\"practice member, made up\"}")
+                  .find("\"ok\":true") != std::string::npos);
+    }
+    const std::string bundle =
+        "{\"cmd\":\"bundle_send\",\"service\":\"mars\",\"directory_only\":\"Y\",\"to\":\"STA-B STA-C\"}";
+    before = out();
+    a = ask(bundle, 0);
+    const int each = (out() - before) / 2;
+    CHECK(a.ok && each >= 2);
+    since = last_row();
+    before = out();
+    a = ask(bundle, each + 1);
+    restore();
+    told("bundle_send, a later part refused", before);
+    CHECK(a.ok && out() - before == each && to_only("STA-B", since) == 0);
+    mid.instead = nullptr;
     std::cout << "\n";
     core.stop();
 }
