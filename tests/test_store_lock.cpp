@@ -8,6 +8,8 @@
 #include "../src/greybeard_modem.h"
 #include "../src/sha256.h"
 #include "../src/ops.h"
+#include "../src/parts.h"
+#include "../src/station.h"
 #include "check.h"
 #include "emcon_release.h"
 #include "services_fixture.h"
@@ -27,7 +29,9 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -853,6 +857,194 @@ void a_piece_with_nothing_to_store() {
     CHECK(count_of(st.db, "SELECT COUNT(*) FROM messages WHERE id = 'P-1'") == 1);
 }
 
+// The other connection takes the lock in the middle of a request: right after
+// the commit that gave out its k-th message id. It counts commits of the core's
+// own connection, so no computer's speed is in it.
+std::vector<sqlite3*> g_opened;
+int opened(sqlite3* db, char**, const sqlite3_api_routines*) {
+    g_opened.push_back(db);
+    return SQLITE_OK;
+}
+struct Middle {
+    std::string db;
+    int at = 0;  // the message ids given out when the lock is taken; 0: not armed
+    std::unique_ptr<Lock> lock;
+    int ids() const { return std::max(0, count_of(db, "SELECT value FROM meta WHERE key = 'seq'")); }
+    static int commit(void* self, sqlite3*, const char*, int) {
+        auto* m = static_cast<Middle*>(self);
+        if (m->at && !m->lock && m->ids() >= m->at) m->lock = std::make_unique<Lock>(m->db);
+        return SQLITE_OK;
+    }
+};
+
+// A request that queues many messages is refused because the database is held
+// in the middle of it (mARScom-network #30): none of its messages is stored,
+// nothing of it goes on the air, no tape of it stays, and a second try queues
+// each copy once.
+void refused_in_the_middle() {
+    const fs::path dir = work_dir("middle");
+    Middle mid;
+    mid.db = (dir / "A.db").string();
+    auto radio = std::make_unique<Quiet>();
+    Quiet* modem = radio.get();
+    g_opened.clear();
+    sqlite3_auto_extension(reinterpret_cast<void (*)()>(opened));
+    Core core(CoreConfig{"NCS-A", mid.db, 3, 1, true}, std::move(radio));
+    sqlite3_cancel_auto_extension(reinterpret_cast<void (*)()>(opened));
+    CHECK(!g_opened.empty());
+    for (auto* db : g_opened) sqlite3_wal_hook(db, Middle::commit, &mid);
+    core.set_services(test_services());
+    core.set_ops(std::make_shared<Ops>("NCS-A", mid.db));
+    auto ring = std::make_shared<keys::Keyring>((dir / "A.keys").string());
+    std::string err;
+    CHECK(ring->load(&err));
+    core.set_keyring(ring);
+    const int64_t now = static_cast<int64_t>(std::time(nullptr));
+    auto me = std::make_shared<station::Identity>();
+    CHECK(station::make_identity("NCS-A", now, *me, &err));
+    core.set_identity(me, (dir / "A.id").string());
+    core.start();  // in EMCON, so what is queued stays where it can be counted
+    for (const char* call : {"STA-B", "STA-C", "STA-D"}) {
+        station::Identity other;
+        station::Card card;
+        std::string what;
+        CHECK(station::make_identity(call, now, other, &err));
+        CHECK(core.add_card(station::format_card(other), "test", false, card, what, &err));
+    }
+
+    const std::string group = ApiServer::handle(core, "{\"cmd\":\"book_put\",\"world\":\"mars\",\"name\":\"GRP\","
+                                                      "\"kind\":\"collective\",\"members\":\"STA-B,STA-C,STA-D\"}");
+    CHECK(group.find("\"ok\":true") != std::string::npos);
+
+    const auto out = [&] { return count_of(mid.db, "SELECT COUNT(*) FROM messages WHERE direction = 'out'"); };
+    const auto twice = [&] {
+        return count_of(mid.db, "SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE direction = 'out' "
+                                "GROUP BY dst, body HAVING COUNT(*) > 1)");
+    };
+    const auto tapes = [&] {
+        std::set<std::string> t;
+        for (auto& k : ring->list()) t.insert(k.tape);
+        return static_cast<int>(t.size());
+    };
+    struct Answer {
+        bool ok = false;
+        std::string error;
+    };
+    // The reply of one request, the lock taken after its k-th id (0: never).
+    const auto ask = [&](const std::string& line, int k) {
+        mid.at = k ? mid.ids() + k : 0;
+        const auto t0 = Clock::now();
+        const std::string reply = ApiServer::handle(core, line);
+        const bool locked = static_cast<bool>(mid.lock);
+        mid.at = 0;
+        mid.lock.reset();
+        CHECK(locked == (k != 0));
+        JsonValue v;
+        CHECK(parse_json(reply, v));
+        Answer a;
+        a.ok = v.get("ok") && v.get("ok")->b;
+        if (const JsonValue* e = v.get("error")) a.error = e->s;
+        std::cout << "  " << (a.ok ? "ok" : "refused: " + a.error) << " (" << ms_since(t0) << " ms)";
+        return a;
+    };
+    const auto told = [&](const std::string& what, int before) {
+        std::cout << "; " << what << ": " << out() - before << " message(s) stored, " << tapes() << " tape(s), "
+                  << twice() << " sent twice\n";
+    };
+    const auto refused = [](const Answer& a) {
+        return !a.ok && a.error.find("nothing was done") != std::string::npos;
+    };
+
+    const std::string net_tape =
+        "{\"cmd\":\"net_tape\",\"service\":\"mars\",\"net\":\"T\",\"members\":\"STA-B STA-C STA-D\",\"days\":\"31\",\"send\":\"Y\"}";
+    Answer a = ask(net_tape, 4);
+    told("net_tape", 0);
+    CHECK(refused(a));
+    CHECK(out() == 0);
+    CHECK(tapes() == 0);
+    // Nothing of it goes on the air when EMCON is released.
+    release_emcon(core);
+    nap(300);
+    CHECK(modem->sends.load() == 0);
+    core.emcon_on();
+
+    int before = out();
+    a = ask(net_tape, 0);
+    told("net_tape again", before);
+    const int total = out() - before;
+    CHECK(a.ok);
+    CHECK(total >= 6 && total % 3 == 0);
+    CHECK(tapes() == 1);
+    CHECK(twice() == 0);
+
+    // Held at the last id: the request is whole or not there at all.
+    before = out();
+    const int had = tapes();
+    a = ask(net_tape, total);
+    told("net_tape, held at its end", before);
+    CHECK(a.ok ? out() - before == total && tapes() == had + 1 : refused(a) && out() == before && tapes() == had);
+
+    for (const std::string line :
+         {std::string("{\"cmd\":\"bundle_send\",\"service\":\"mars\",\"directory_only\":\"Y\",\"to\":\"STA-B STA-C STA-D\"}"),
+          std::string("{\"cmd\":\"send\",\"service\":\"mars\",\"to\":\"GRP\",\"body\":\"HELD IN THE MIDDLE\"}"),
+          std::string("{\"cmd\":\"compose_send\",\"service\":\"mars\",\"template\":\"FREE_FORM\",\"procedure\":"
+                      "\"ACP127_PLAINDRESS\",\"prec\":\"R\",\"routing\":\"STA-B\",\"to\":\"STA-B\","
+                      "\"to_station\":\"GRP\",\"text\":\"HELD IN THE MIDDLE\"}")}) {
+        before = out();
+        a = ask(line, 2);
+        told(line.substr(8, line.find('"', 8) - 8), before);
+        CHECK(refused(a));
+        CHECK(out() == before);
+        const int left = out();
+        a = ask(line, 0);
+        told("second try", left);
+        CHECK(a.ok && out() - before == 3);
+    }
+
+    // Parts sent again. What the queue knows of a request changes with its
+    // messages or not at all.
+    std::string tag;
+    for (auto& m : core.list(100)) {
+        parts::Head h;
+        if (m.direction == "out" && m.dst == "STA-B" && parts::head(m.body, h) && h.kind == "TAPE") tag = h.tag;
+    }
+    CHECK(!tag.empty());
+    before = out();
+    const std::string resend = "{\"cmd\":\"parts_resend\",\"service\":\"mars\",\"to\":\"STA-B\",\"tag\":\"" + tag +
+                               "\",\"parts\":\"1 2\"}";
+    a = ask(resend, 1);
+    told("parts_resend", before);
+    CHECK(refused(a));
+    CHECK(out() == before);
+
+    for (int n : {1, 2}) {
+        Store::PartAsk ask_;
+        ask_.request_id = "REQ-1";
+        ask_.part = n;
+        ask_.station = "STA-B";
+        ask_.kind = "TAPE";
+        ask_.tag = tag;
+        ask_.state = "waiting";
+        ask_.asked = now;
+        core.put_part_ask(ask_);
+    }
+    const auto waiting = [&] { return count_of(mid.db, "SELECT COUNT(*) FROM part_asks WHERE state = 'waiting'"); };
+    CHECK(waiting() == 2);
+    release_emcon(core);
+    before = out();
+    const std::string queue_send = "{\"cmd\":\"parts_queue_send\",\"service\":\"mars\"}";
+    // Held at the second send: the first one's mark must not be written alone.
+    a = ask(queue_send, 2);
+    told("parts_queue_send", before);
+    CHECK(refused(a));
+    CHECK(out() == before);
+    CHECK(waiting() == 2);
+    a = ask(queue_send, 0);
+    CHECK(a.ok && out() - before == 2 && waiting() == 0);
+    std::cout << "\n";
+    core.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -860,7 +1052,8 @@ int main() {
                        retry_interval, capture_never_stored,
                        book_writes_while_traffic_runs,
                        traffic_around_a_large_import,
-                       a_piece_with_nothing_to_store}) {
+                       a_piece_with_nothing_to_store,
+                       refused_in_the_middle}) {
         try {
             test();
         } catch (const std::exception& e) {
