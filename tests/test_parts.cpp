@@ -239,6 +239,26 @@ static Box out_of_can(const fs::path& dir, const std::string& typed, std::unique
     return b;
 }
 
+// What a request that queues many messages said when it failed or gave a wrong
+// count: its errors, the stations left out and the time it took. Never the
+// reply itself, which holds sealed tapes and keys.
+static void say_why(bool good, const char* what, const JsonValue& v, std::chrono::steady_clock::time_point since) {
+    if (good) return;
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - since).count();
+    const JsonValue& r = v.get("result") ? sub(v, "result") : v;  // a form's reply carries the call's
+    std::cout << "  " << what << " after " << ms << " ms: " << (ok(v) ? "ok" : "not ok") << ", error \"" << str(v, "error")
+              << "\"\n";
+    if (r.get("error") && &r != &v) std::cout << "    call error \"" << str(r, "error") << "\"\n";
+    for (const char* list : {"no_card", "failed"})
+        if (r.get(list)) {
+            std::cout << "    " << list << ":";
+            for (auto& x : arr(r, list)) std::cout << " [" << x.s << "]";
+            std::cout << "\n";
+        }
+    for (auto& e : arr(r, "sealed"))
+        if (!str(e, "error").empty()) std::cout << "    " << str(e, "station") << ": " << str(e, "error") << "\n";
+}
+
 // The newest choice a form offers for a field (a card or bundle that came in).
 static std::string pick(Core& c, const std::string& form_id, const std::string& key) {
     std::string out;
@@ -437,7 +457,9 @@ static void drill(const fs::path& dir) {
     std::ofstream(plan) << "P1 5000000\n";
     fs::permissions(plan, fs::perms::owner_read | fs::perms::owner_write);
     radio_a->hold(true);
+    const auto bundle_asked = std::chrono::steady_clock::now();
     r = form(*A.core, "BUNDLE_SEND", {{"to", "STA-B"}, {"label", "grown region"}});
+    say_why(ok(r) && arr(first(arr(sub(r, "result"), "sent")), "ids").size() >= 2, "BUNDLE_SEND", r, bundle_asked);
     CHECK(ok(r));
     const JsonValue& bs = first(arr(sub(r, "result"), "sent"));
     int bof = static_cast<int>(num(bs, "parts"));
@@ -479,7 +501,9 @@ static void drill(const fs::path& dir) {
     Box D = out_of_can(dir / "d", "STA-D", std::move(md), 3);  // holds parts 3 s
     if (!pair_up(C, D)) return;
     radio_c->hold(true);
+    auto asked = std::chrono::steady_clock::now();
     r = form(*C.core, "NET_TAPE", {{"net", "drill net"}, {"members", "STA-D"}, {"days", "40"}});
+    say_why(ok(r) && arr(first(arr(sub(r, "result"), "sealed")), "ids").size() >= 2, "drill NET_TAPE", r, asked);
     CHECK(ok(r));
     const JsonValue& cs = first(arr(sub(r, "result"), "sealed"));
     std::vector<std::string> cids;
@@ -582,7 +606,11 @@ static void rally(const fs::path& dir) {
     // A month's tape to every member: three parts each, each copy sealed to
     // its member. Part 2 is lost for STA-01 to STA-05.
     radio_a->hold(true);
+    auto asked = std::chrono::steady_clock::now();
     r = form(*A.core, "NET_TAPE", {{"net", "rally net"}, {"members", everyone}, {"days", "31"}});
+    bool whole = ok(r) && arr(sub(r, "result"), "sealed").size() == static_cast<size_t>(kMembers);
+    for (auto& e : arr(sub(r, "result"), "sealed")) whole = whole && arr(e, "ids").size() >= 2;
+    say_why(whole, "rally NET_TAPE", r, asked);
     CHECK(ok(r) && arr(sub(r, "result"), "sealed").size() == static_cast<size_t>(kMembers));
     for (auto& e : arr(sub(r, "result"), "sealed")) {
         std::vector<std::string> ids;
@@ -607,7 +635,11 @@ static void rally(const fs::path& dir) {
         CHECK(ok(call(*A.core, {{"cmd", "book_put"}, {"world", "mars"}, {"name", n}, {"call", n}, {"note", "made up for the drill"}})));
     }
     CHECK(ok(form(*A.core, "BUNDLE_MAKE", {{"out", (stick / "region.pnb").string()}})));
+    asked = std::chrono::steady_clock::now();
     r = call(*A.core, {{"cmd", "bundle_send"}, {"service", "mars"}, {"directory_only", "Y"}, {"to", everyone}, {"file", (stick / "region.pnb").string()}});
+    whole = ok(r) && arr(r, "sent").size() == static_cast<size_t>(kMembers) && arr(r, "failed").empty();
+    for (auto& e : arr(r, "sent")) whole = whole && arr(e, "ids").size() >= 3;
+    say_why(whole, "rally bundle_send", r, asked);
     CHECK(ok(r) && arr(r, "sent").size() == static_cast<size_t>(kMembers));
     std::cerr << "  rally: shared bundle of 260 entries, " << num(r, "parts") / kMembers << " parts each\n";
     // Part 2 lost for STA-06 to STA-17, part 3 for STA-13 to STA-20.
@@ -668,7 +700,9 @@ static void rally(const fs::path& dir) {
     // One press.
     r = show(*A.core, "PARTS_QUEUE");
     CHECK(choice_values(r, "queue") == std::vector<std::string>{"ALL"});
+    asked = std::chrono::steady_clock::now();
     r = form(*A.core, "PARTS_QUEUE", {{"queue", "ALL"}});
+    say_why(ok(r) && num(sub(r, "result"), "sends") == 7, "rally PARTS_QUEUE", r, asked);
     CHECK(ok(r) && num(sub(r, "result"), "sends") == 7 && num(sub(r, "result"), "stations") == 20);
     CHECK(num(call(*A.core, {{"cmd", "parts_queue"}}), "sends") == 0);
     // Every member opens its tape and loads the bundle.

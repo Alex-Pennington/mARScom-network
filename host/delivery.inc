@@ -50,6 +50,12 @@ void Core::put_part_ask(const Store::PartAsk& a) {
 
 void Core::set_part_ask(const std::string& request_id, int part, const std::string& state, const std::string& sent_id,
                         int64_t at) {
+    if (Batch* b = batch()) {
+        b->writes.push_back([this, request_id, part, state, sent_id, at] {
+            store_.set_part_ask(request_id, part, state, sent_id, at);
+        });
+        return;
+    }
     StoreTurn g(*this, Turn::operate);
     store_.set_part_ask(request_id, part, state, sent_id, at);
 }

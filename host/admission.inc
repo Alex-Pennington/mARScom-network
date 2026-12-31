@@ -89,6 +89,49 @@ std::string Core::payload_mode_refusal(const std::string& service, const std::st
     return {};
 }
 
+thread_local Core::Batch* Core::t_batch_ = nullptr;
+
+Core::Batch::Batch(Core& c) : core(c), outer(t_batch_), open(!c.batch()) { t_batch_ = this; }
+
+Core::Batch::~Batch() { t_batch_ = outer; }
+
+Core::Batch* Core::batch() const {
+    for (Batch* b = t_batch_; b; b = b->outer)
+        if (&b->core == this && b->open) return b;
+    return nullptr;
+}
+
+void Core::batch_commit() {
+    Batch* b = batch();
+    if (!b) return;
+    b->open = false;
+    if (b->writes.empty()) return;
+    StoreTurn g(*this, Turn::operate);
+    store_.atomic([&] {
+        for (auto& w : b->writes) w();
+    });
+    g.commit();  // stored before it is scheduled or told
+    wake_loopback_locked();
+    if (log_fn_)
+        for (auto& line : b->told) log_fn_(line);
+}
+
+void Core::batch_drop() {
+    if (Batch* b = batch()) b->open = false;
+}
+
+Core::BatchMark Core::batch_mark() const {
+    const Batch* b = batch();
+    return b ? BatchMark{b->writes.size(), b->told.size()} : BatchMark{};
+}
+
+void Core::batch_drop_since(const BatchMark& m) {
+    if (Batch* b = batch()) {
+        b->writes.resize(m.first);
+        b->told.resize(m.second);
+    }
+}
+
 std::string Core::submit(const std::string& to, char prec, const std::string& body, std::string* error,
                          const SendOpts& o) {
     return admit(to, prec, body, error, o, {});
@@ -155,6 +198,9 @@ std::string Core::admit(const std::string& to, char prec, const std::string& bod
     }
     m.created_at = m.updated_at = now_utc();
     struct InvalidRender {};
+    // A rendered message is the one message of its call, and its serials are
+    // taken with its insert: it is stored at once, or neither is.
+    Batch* const held_back = render ? nullptr : batch();
     auto insert = [&] {
         // The final serial can have more digits than the validation placeholder.
         if (render) {
@@ -162,6 +208,7 @@ std::string Core::admit(const std::string& to, char prec, const std::string& bod
             if (m.body.empty() || m.body.size() > kMaxBody) throw InvalidRender{};
         }
         m.id = cfg_.station + "-" + std::to_string(store_.next_seq());
+        if (held_back) return;
         store_.insert(m);
         record_event(m.id, event);
     };
@@ -174,6 +221,14 @@ std::string Core::admit(const std::string& to, char prec, const std::string& bod
         return fail("message is longer than " + std::to_string(kMaxBody) + " bytes");
     }
     g.commit();  // stored before it is scheduled or told
+    if (held_back) {
+        held_back->writes.push_back([this, m, event] {
+            store_.insert(m);
+            record_event(m.id, event);
+        });
+        held_back->told.push_back(m.id + ": " + event);
+        return m.id;
+    }
     if (!held) wake_loopback_locked();
     if (log_fn_) log_fn_(m.id + ": " + event);
     return m.id;
