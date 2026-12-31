@@ -172,6 +172,38 @@ public:
     std::string submit(const std::string& to, char prec, const std::string& body, std::string* error,
                        const SendOpts& o = SendOpts());
 
+    // The messages one request queues are stored together or not at all
+    // (mARScom-network #30). While a Batch is open on a thread, submit gives
+    // each message its id and holds it: it is not in the store, so it is not
+    // counted, released or sent. batch_commit() stores them, with what belongs to
+    // them (clear copies, resend queue marks, log lines), in one transaction;
+    // without it they are gone. A Batch inside another of the same core
+    // does nothing.
+    class Batch {
+    public:
+        explicit Batch(Core& c);
+        ~Batch();
+        Batch(const Batch&) = delete;
+        Batch& operator=(const Batch&) = delete;
+
+    private:
+        friend class Core;
+        Core& core;
+        Batch* outer;
+        bool open;
+        std::vector<std::function<void()>> writes;  // run in the commit's turn
+        std::vector<std::string> told;              // event lines for on_log
+    };
+    // Stores what this thread's batch holds, before a handler's own work that
+    // must come after it; what is submitted later is stored at once. Throws,
+    // with nothing stored, when the store refuses. No batch: does nothing.
+    void batch_commit();
+    void batch_drop();  // what the batch holds is gone, never stored
+    // The same for a part of it: what was submitted since the mark is gone.
+    using BatchMark = std::pair<size_t, size_t>;
+    BatchMark batch_mark() const;
+    void batch_drop_since(const BatchMark& m);
+
     // The one route function (route.h), with this station's tables and book.
     Route route_for(const std::string& service, const std::string& to, const std::string& channel = "",
                     const std::string& route_service = "");
@@ -554,6 +586,8 @@ private:
     std::atomic<bool> stopping_{false};
     std::atomic<int> turns_waiting_{0};  // traffic turns: the loop lets them go first
     bool emcon_unwritten_ = false;
+    static thread_local Batch* t_batch_;  // the innermost on this thread
+    Batch* batch() const;                 // this core's open one on this thread
     std::deque<std::pair<std::string, std::string>> log_waiting_;  // msg id, text
     void log(const std::string& msg_id, const std::string& text);
     std::string without_dial_tags(const std::string& text);
