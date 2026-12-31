@@ -254,7 +254,12 @@ static void repeated_copies(const fs::path& dir, const std::string& service) {
             const auto other = acp127_fixture("TEST-RXB", "TEST-RXA", serial, "INDEPENDENT MESSAGE");
             second = a.submit("TEST-RXB", 'R', other, &error, SendOpts::in(service));
         } else {
-            second = str(call(a, {{"cmd", "retransmit"}, {"id", first}, {"to", "TEST-RXB"}, {"confirm", "Y"}}),
+            // As a screen resends: the core holds the question, and the y comes over 0.5 s after it.
+            const auto asked = str(call(a, {{"cmd", "retransmit_prepare"}, {"id", first}, {"to", "TEST-RXB"}}),
+                                   "prepare_id");
+            std::this_thread::sleep_for(std::chrono::milliseconds(550));
+            second = str(call(a, {{"cmd", "retransmit"}, {"id", first}, {"to", "TEST-RXB"}, {"prepare_id", asked},
+                                  {"confirm", "Y"}}),
                          "out_id");
         }
         CHECK(!second.empty() && first != second);
