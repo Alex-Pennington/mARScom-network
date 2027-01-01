@@ -148,6 +148,7 @@ bool Core::claim_key(const KeyItem& it, std::string* error, const std::function<
         if (error) *error = std::string("not keyed: ") + e.what();
         return false;
     }
+    handed_at_[it.msg_id] = std::chrono::steady_clock::now();
     return true;
 }
 
@@ -329,7 +330,9 @@ void Core::key_automatic() {
                 // Still that mode's: an operator's requeue or release made it his own.
                 if (!row || row->burst != it.burst || row->mode != mode || !key_checks(*row, &why)) return false;
                 if (!store_.claim_key(it.msg_id, it.burst)) return false;
-                return guarded("claim", [&] { g.commit(); });  // committed, then keyed
+                if (!guarded("claim", [&] { g.commit(); })) return false;  // committed, then keyed
+                handed_at_[it.msg_id] = std::chrono::steady_clock::now();
+                return true;
             },
             [this](const KeyItem& it, const GaleKeyReply& rep) {
                 if (rep.reached && (!rep.answered || rep.accepted)) return;  // its result file decides
@@ -405,6 +408,14 @@ void Core::handle_key_result(const std::string& burst, bool keyed, const std::st
         return;
     }
     y_undo_.erase(m->id);  // its result is in: no y of it is answered n now
+    // Cancelled while the controller had it (no result came in time), and it
+    // keyed after all: it was transmitted, and the state says so. Nothing more
+    // is sent: no acknowledgement is waited for.
+    if (keyed && m->state == "cancelled") {
+        store_.mark_sent(m->id, 0, delivered);
+        log(m->id, burst + " " + kd + ": it was transmitted before the cancel could apply, so it is shown as sent");
+        return;
+    }
     // A message failed as "result unknown" is still this burst's, and its
     // result was never known: an answer that comes late for it decides it.
     const bool unknown = m->state == "failed" && m->last_error == kSisResultUnknown;
@@ -458,7 +469,8 @@ void Core::handle_key_unknown(const std::string& burst, const std::string& why) 
         log("", burst + ": " + said + " (an ack, an orderwire or traffic no longer held)");
         return;
     }
-    if (m->state != "written") {
+    // Cancelled while the controller had it: "cancelled" would say it was not sent.
+    if (m->state != "written" && m->state != "cancelled") {
         log(m->id, burst + ": " + said + " (it is " + m->state + " now, so nothing changes)");
         return;
     }

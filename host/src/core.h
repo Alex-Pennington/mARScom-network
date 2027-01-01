@@ -474,6 +474,8 @@ public:
     // before the key goes: false with *error when it may not go now.
     bool claim_key(const KeyItem& it, std::string* error,
                    const std::function<bool(std::string*)>& take = {}) override;
+    // For tests: how long after a hand-down cancel waits for the result.
+    void set_cancel_wait(int seconds) { cancel_wait_s_ = seconds; }
     // For tests: run in claim_key's turn, just before the y is taken.
     void set_before_take(std::function<void()> f) { before_take_ = std::move(f); }
     // gale-key never got the key: the burst may be asked again.
@@ -742,6 +744,10 @@ private:
     std::unique_ptr<GaleKey> orders_;
     GaleKey* orders_made();
     std::set<std::string> key_queued_;    // automatic keys handed to gale-key's thread, not yet claimed
+    // When each message was handed to the station controller (or found handed
+    // at the start): cancel is refused while its result can still come.
+    std::map<std::string, std::chrono::steady_clock::time_point> handed_at_;
+    int cancel_wait_s_ = 300;
     std::map<std::string, std::chrono::steady_clock::time_point> key_retry_;  // gale-key wasn't reached: not before
     std::set<std::string> key_told_;      // bursts already logged as never to be asked of gale-key
     // An ACK or orderwire written to the outbox (not a message: memory only).

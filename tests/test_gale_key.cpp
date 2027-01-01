@@ -2020,8 +2020,9 @@ int main() {
         CHECK(wait_for([&] { return s.state(id) == "sent"; }, 5000));
         CHECK(f.count("key") == 1);
 
-        // Cancel is the operator's way out: allowed while handed down, and the log says
-        // the controller had it. It cannot stop the key; a requeue of it is deliberate.
+        // A cancel cannot stop a key that is under way, so it does not answer "ok"
+        // while the result can still come: it says where the message is, and the
+        // state then follows what was transmitted (mARScom-network #34).
         f.key_ms = 800;
         f.hold_result = true;  // still handed down when it is cancelled
         const std::string idc = s.written("FARSTN", "CANCELLED WHILE HANDED DOWN");
@@ -2029,10 +2030,29 @@ int main() {
         s.now = s.now + 2;
         CHECK(ok(call(*s.core, {{"cmd", "key_confirm"}, {"prepare_id", pc}, {"confirm", "Y"}})));
         CHECK(f.count("key") == 2);
-        CHECK(ok(call(*s.core, {{"cmd", "cancel"}, {"id", idc}})) && s.state(idc) == "cancelled");
-        CHECK(has(s.events_text(), "handed to the station controller"));
-        f.key_ms = 1500;
+        rep = call(*s.core, {{"cmd", "cancel"}, {"id", idc}});
+        CHECK(!ok(rep) && has(str(parsed(rep), "error"), "is already with the transmitter and can be on the air") &&
+              has(str(parsed(rep), "error"), "cancel it again"));
+        CHECK(s.state(idc) == "written");
+        CHECK(has(s.events_text(), "not done: it was already handed to the station controller"));
         f.hold_result = false;
+        CHECK(wait_for([&] { return s.state(idc) == "sent"; }, 5000));  // it was keyed
+
+        // No result in the wait time: cancel is the way out, and the log says the
+        // message may have been transmitted. A result that says keyed, late as it
+        // is, shows it as sent.
+        s.core->set_cancel_wait(0);
+        f.hold_result = true;
+        const std::string idw = s.written("FARSTN", "NO RESULT IN TIME");
+        const std::string pw = str(parsed(call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", idw}})), "prepare_id");
+        s.now = s.now + 2;
+        CHECK(ok(call(*s.core, {{"cmd", "key_confirm"}, {"prepare_id", pw}, {"confirm", "Y"}})));
+        CHECK(ok(call(*s.core, {{"cmd", "cancel"}, {"id", idw}})) && s.state(idw) == "cancelled");
+        CHECK(has(s.events_text(), "no result came, so it may have been transmitted"));
+        f.hold_result = false;
+        CHECK(wait_for([&] { return s.state(idw) == "sent"; }, 5000));
+        s.core->set_cancel_wait(300);
+        f.key_ms = 1500;
 
         // The controller refuses it (the token was spent): failed, and now requeue works.
         const std::string id2 = s.written("FARSTN", "REFUSED THEN REQUEUED");

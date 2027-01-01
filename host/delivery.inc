@@ -24,14 +24,25 @@ bool Core::cancel(const std::string& id, std::string* error, const std::string& 
         m->state != "failed" && m->state != "written")
         return refuse(error, id + " is " + m->state +
                                  "; only queued, held, written, sent, unacked or failed traffic can be cancelled");
-    // A handed-down message can be cancelled, but the cancel cannot stop a key already under way.
+    // A handed-down message is on its way to the air and the cancel cannot stop
+    // it, so it is not answered "ok" while its result can still come. After that
+    // time cancel is the way out for a message whose result never came.
     std::string handed;
     const bool was_handed = handed_down(*m, &handed);
+    if (was_handed) {
+        const auto at = handed_at_.find(id);
+        if (at != handed_at_.end() &&
+            std::chrono::steady_clock::now() - at->second < std::chrono::seconds(cancel_wait_s_)) {
+            log(id, "cancel by " + by + " not done: it was already handed to the station controller");
+            return refuse(error, id + " is already with the transmitter and can be on the air. Wait for its result. "
+                                      "If no result comes in 5 minutes, cancel it again.");
+        }
+    }
     store_.set_state(id, "cancelled", "cancelled by " + by);
     y_undo_.erase(id);
     log(id, "cancelled by " + by + " (was " + m->state + ")" +
-                (was_handed ? "; it had been handed to the station controller, whose key may still be under way: "
-                              "check the log before requeueing it"
+                (was_handed ? "; it had been handed to the station controller and no result came, so it may have "
+                              "been transmitted: check the log before requeueing it"
                             : std::string()));
     return true;
 }

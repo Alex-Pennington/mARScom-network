@@ -14,8 +14,10 @@ void Core::start() {
         // that stopped before its SIS answer. Nobody waits for that answer now,
         // so each is settled from the controller's status.last (gale_key.h).
         std::vector<KeyItem> asked;
-        if (sis_link())
-            for (auto& r : store_.written_asked()) asked.push_back(KeyItem{r.id, r.burst, r.world, r.channel, r.dst});
+        for (auto& r : store_.written_asked()) {
+            handed_at_[r.id] = std::chrono::steady_clock::now();
+            if (sis_link()) asked.push_back(KeyItem{r.id, r.burst, r.world, r.channel, r.dst});
+        }
         if (!asked.empty()) {
             log("", std::to_string(asked.size()) + " message(s) were handed to the station controller before this "
                                                      "start and have no answer: each is settled from its status");
