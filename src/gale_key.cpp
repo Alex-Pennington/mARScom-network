@@ -1045,12 +1045,6 @@ bool GaleKey::take_kind(const std::string& prepare_id, const std::string& want, 
         }
         return false;
     }
-    // A question put while a cancel or hold of its message runs: no y for it.
-    if (it->second.kind == "air" && no_key_.count(it->second.item.msg_id)) {
-        held_.erase(it);
-        if (error) *error = "no such y dialog held (cancelled, used or expired): open it again";
-        return false;
-    }
     const double now = clock_();
     if (now > it->second.until) {
         gone(it->second, "the y expired unanswered");
