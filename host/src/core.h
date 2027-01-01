@@ -118,6 +118,7 @@ struct SendOpts {
     std::string payload_mode;  // empty leaves the mode to the controller
     bool enciphered = false;    // codress: only in a service whose table allows encryption
     bool require_controller_channel = false;  // internally generated traffic confined to its net's channel
+    bool answers_heard = false;  // a receipt or machine answer: back to the call a message came from
     static SendOpts in(std::string service, std::string channel = "", std::string format = "") {
         SendOpts o;
         o.service = std::move(service);
