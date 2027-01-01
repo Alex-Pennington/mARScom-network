@@ -150,6 +150,7 @@ struct FakeController {
     };
     std::vector<Heard> heard;
     bool status_silent = false;  // status gets no answer
+    std::function<void()> on_status;  // run once, as the next status arrives (under no lock)
     std::atomic<bool> run{false};
     std::vector<int> lfds;
     std::vector<std::string> lnames;  // the service of each SIS listener ("" the local socket)
@@ -286,6 +287,12 @@ struct FakeController {
         }
         JsonValue req;
         parse_json(buf.substr(0, buf.find('\n')), req);
+        std::function<void()> hook;
+        if (str(req, "cmd") == "status") {
+            std::lock_guard<std::mutex> g(mu);
+            hook.swap(on_status);
+        }
+        if (hook) hook();
         std::string reply;
         {
             std::lock_guard<std::mutex> g(mu);
@@ -1154,12 +1161,12 @@ int main() {
             std::thread t([&] {
                 r = parsed(call(*s.core, {{"cmd", "key_confirm"}, {"prepare_id", str(p, "prepare_id")}, {"confirm", "Y"}}));
             });
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
             {
                 std::lock_guard<std::mutex> g(f.mu);
                 f.send_channel["mars"] = to;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
             CHECK(sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK);
             sqlite3_close(db);
             t.join();
@@ -1169,6 +1176,45 @@ int main() {
             std::string why;
             CHECK(ok(call(*s.core, {{"cmd", "key_cancel"}, {"prepare_id", str(r, "prepare_id")}})));
             CHECK(s.core->cancel(mw, &why));
+            std::lock_guard<std::mutex> g(f.mu);
+            f.send_channel["mars"] = was;
+        }
+
+        // ---- an n or an EMCON during the status read that shows the move: no new question
+        for (const bool by_emcon : {false, true}) {
+            const std::string mq = s.written("FARSTN", by_emcon ? "EMCON IN THE READ" : "N IN THE READ");
+            JsonValue p = parsed(call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", mq}}));
+            const std::string id = str(p, "prepare_id");
+            const std::string was = str(sub(p, "confirm"), "channel");
+            const std::string to = was == "P2" ? "P1" : "P2";
+            const size_t at = f.count_reqs();
+            s.now = s.now + 2;
+            sqlite3* db = nullptr;
+            CHECK(sqlite3_open(s.core->db_path().c_str(), &db) == SQLITE_OK);
+            sqlite3_busy_timeout(db, 60000);
+            CHECK(sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+            JsonValue r;
+            std::thread t([&] {
+                r = parsed(call(*s.core, {{"cmd", "key_confirm"}, {"prepare_id", id}, {"confirm", "Y"}}));
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            {
+                std::lock_guard<std::mutex> g(f.mu);
+                f.on_status = [&] {
+                    if (by_emcon) s.gk->drop_for_emcon();
+                    else s.gk->cancel(id);
+                    std::lock_guard<std::mutex> h(f.mu);
+                    f.send_channel["mars"] = to;
+                };
+            }
+            t.join();
+            CHECK(sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK);
+            sqlite3_close(db);
+            CHECK(!flag(r, "ok") && str(r, "prepare_id").empty());
+            CHECK(has(str(r, "error"), by_emcon ? "EMCON was switched on after this question" : "no such y dialog held"));
+            CHECK(s.gk->held() == 0 && f.count_reqs() == at && s.state(mq) == "written");
+            std::string why;
+            CHECK(s.core->cancel(mq, &why));
             std::lock_guard<std::mutex> g(f.mu);
             f.send_channel["mars"] = was;
         }

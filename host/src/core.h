@@ -347,7 +347,7 @@ public:
     // Writes a line to the station's event log (key loads and zeroizes).
     void note(const std::string& text) override;
     // The same, against one message (its EVENTS tab): operator marks, QSLs, retransmits.
-    void note_on(const std::string& msg_id, const std::string& text);
+    void note_on(const std::string& msg_id, const std::string& text) override;
     // Deletes these messages (the in box's purge, api_inbox.cpp, which picks
     // them) and writes one line saying so. Returns how many went.
     int purge(const std::vector<std::string>& ids, const std::string& why);
@@ -469,6 +469,8 @@ public:
     // before the key goes: false with *error when it may not go now.
     bool claim_key(const KeyItem& it, std::string* error,
                    const std::function<bool(std::string*)>& take = {}) override;
+    // For tests: run in claim_key's turn, just before the y is taken.
+    void set_before_take(std::function<void()> f) { before_take_ = std::move(f); }
     // gale-key never got the key: the burst may be asked again.
     void unclaim_key(const KeyItem& it) override;
     // What a y dialog answered n undoes (docs/api.md, qsl and "hold, release,
@@ -755,6 +757,7 @@ private:
         int64_t qsl_at = 0;  // the qsl_at that qsl set on it (0: none)
     };
     std::map<std::string, YUndo> y_undo_;
+    std::function<void()> before_take_;  // set_before_take
     // y dialogs GaleKey dropped without their y: message id, why. Its own
     // lock, never mu_: GaleKey tells of them on threads that may hold mu_.
     std::mutex y_mu_;

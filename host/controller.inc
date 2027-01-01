@@ -134,7 +134,9 @@ bool Core::claim_key(const KeyItem& it, std::string* error, const std::function<
         return false;
     }
     if (!key_checks(*r, error, sis ? &it.channel : nullptr)) return false;
-    // Taken inside the turn: nothing voids the y between this and the claim.
+    if (before_take_) before_take_();
+    // The y is taken inside the turn: an EMCON, n or newer question that came
+    // after the caller's last look claims nothing.
     if (take && !take(error)) return false;
     if (!store_.claim_key(it.msg_id, it.burst)) {
         if (error) *error = "the controller already has " + it.burst;
