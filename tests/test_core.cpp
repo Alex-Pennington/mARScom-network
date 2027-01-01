@@ -25,8 +25,10 @@ static fs::path tmpdir() {
     return d;
 }
 
-static bool wait_for(const std::function<bool()>& cond, int ms = 5000) {
-    auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+// Returns when the event has happened. The limit only ends a run that has
+// failed, so it is far above a wait for the disk (an fsync took 4.6 s).
+static bool wait_for(const std::function<bool()>& cond) {
+    auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
     while (std::chrono::steady_clock::now() < end) {
         if (cond()) return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -249,13 +251,18 @@ int main() {
         // A modem failure is retried, then the message still goes.
         pa->fail_next_sends(1);
         std::string retry = a.submit("B", 'R', "AFTER ONE FAILURE", &err, SendOpts::in("mars"));
-        CHECK(wait_for([&] { return state_of(a, retry) == "acked"; }, 8000));
+        CHECK(wait_for([&] { return state_of(a, retry) == "acked"; }));
         CHECK(a.get(retry) && a.get(retry)->attempts == 2);
+        // The delay the core chose, as it said it: a slow disk does not change it.
+        bool said = false;
+        for (auto& e : a.events(0, 1000))
+            said = said || (e.msg_id == retry && e.text.find("retry in 1 s") != std::string::npos);
+        CHECK(said);
 
         // Too many failures marks it failed.
         pa->fail_next_sends(10);
         std::string dead = a.submit("B", 'R', "NEVER ARRIVES", &err, SendOpts::in("mars"));
-        CHECK(wait_for([&] { return state_of(a, dead) == "failed"; }, 15000));
+        CHECK(wait_for([&] { return state_of(a, dead) == "failed"; }));
         pa->fail_next_sends(0);
 
         // A damaged frame is dropped; nothing is stored at B, A stays "sent".
@@ -325,7 +332,7 @@ int main() {
         CHECK(sqlite3_exec(other, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK);
         sqlite3_close(other);
         // Still running: the traffic lands once the store is free, both ways.
-        CHECK(wait_for([&] { return state_of(d, id) == "acked"; }, 20000));
+        CHECK(wait_for([&] { return state_of(d, id) == "acked"; }));
         r = ApiServer::handle(c, R"({"cmd":"send","service":"mars","to":"D","prec":"R","body":"AFTER THE LOCK"})");
         CHECK(r.find("\"ok\":true") != std::string::npos);
         c.stop();
