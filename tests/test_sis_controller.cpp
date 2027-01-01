@@ -1692,6 +1692,49 @@ int main() {
         f.stop();
     }
 
+    // ---- cancel is refused as long as the controller can still hold the message, not for
+    //      300 s; with no controller after a restart it is accepted at that limit
+    {
+        // The station controller's own times: 600 + 270 + 270 + 10 = 1150 s.
+        const auto real_times = [](SisLinkConfig& c) {
+            c.ttl_seconds = 600;
+            c.answer_grace_s = 270;
+            c.settle_wait_s = 270;
+            c.settle_retry_ms = 60000;
+        };
+        std::string lost;
+        {
+            FakeController f;
+            f.dir = base;
+            f.mode = "hold";
+            f.start({"mars", "amateur"});
+            Station s(base / "CW", base, real_times);
+            CHECK(wait_for([&] { return s.link->bound("mars", false); }, 5000));
+            const std::string m = s.written("FARSTN", "HELD BY THE CONTROLLER");
+            CHECK(flag(s.y(m), "asked"));
+            CHECK(wait_for([&] { return f.count_reqs() == 1; }, 5000));
+            s.core->age_handed(m, 301);
+            std::string why;
+            CHECK(!s.core->cancel(m, &why) && s.state(m) == "written");
+            CHECK(has(why, "If no result comes in 20 minutes, cancel it again."));
+            CHECK(f.answer_one(false));
+            CHECK(wait_for([&] { return s.state(m) == "failed"; }, 5000));
+            CHECK(s.core->cancel(m, &why) && s.state(m) == "cancelled");
+            lost = s.written("FARSTN", "HANDED DOWN, THEN THE CORE STOPPED");
+            CHECK(flag(s.y(lost), "asked"));
+            CHECK(wait_for([&] { return f.count_reqs() == 2; }, 5000));
+            f.stop();
+        }
+        Station s(base / "CW", base, real_times);
+        CHECK(s.state(lost) == "written");
+        s.core->age_handed(lost, 1149);
+        std::string why;
+        CHECK(!s.core->cancel(lost, &why) && s.state(lost) == "written");
+        s.core->age_handed(lost, 2);
+        CHECK(s.core->cancel(lost, &why) && s.state(lost) == "cancelled");
+        CHECK(has(s.events_text(), "no result came, so it may have been transmitted"));
+    }
+
     // ---- the bound MTU governs: a controller binding 1024 refuses 1500 bytes before the y
     {
         FakeController f;

@@ -476,6 +476,11 @@ public:
                    const std::function<bool(std::string*)>& take = {}) override;
     // For tests: how long after a hand-down cancel waits for the result.
     void set_cancel_wait(int seconds) { cancel_wait_s_ = seconds; }
+    // For tests: as if id had been handed down this much earlier.
+    void age_handed(const std::string& id, int seconds) {
+        std::lock_guard<std::mutex> g(mu_);
+        handed_at_[id] -= std::chrono::seconds(seconds);
+    }
     // For tests: run in claim_key's turn, just before the y is taken.
     void set_before_take(std::function<void()> f) { before_take_ = std::move(f); }
     // gale-key never got the key: the burst may be asked again.
@@ -747,7 +752,14 @@ private:
     // When each message was handed to the station controller (or found handed
     // at the start): cancel is refused while its result can still come.
     std::map<std::string, std::chrono::steady_clock::time_point> handed_at_;
-    int cancel_wait_s_ = 300;
+    int cancel_wait_s_ = -1;  // set_cancel_wait; -1: cancel_wait_s()
+    // The longest a handed-down message stays "written" while its result can
+    // still come, from its hand-down (or from the start that found it handed
+    // down). link = controller: the frame's time to live, the wait for the
+    // answer after it, the wait on status after that, and 10 s. A result that
+    // comes, or ends as unknown, sooner changes the state, and cancel then goes
+    // by the state. Else 300 s: nothing holds the burst but its result file.
+    int cancel_wait_s() const;
     std::map<std::string, std::chrono::steady_clock::time_point> key_retry_;  // gale-key wasn't reached: not before
     std::set<std::string> key_told_;      // bursts already logged as never to be asked of gale-key
     // An ACK or orderwire written to the outbox (not a message: memory only).
