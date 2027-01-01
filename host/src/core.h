@@ -467,7 +467,8 @@ public:
     bool key_item(const std::string& msg_id, const std::string& burst, KeyItem& it, std::string* error) override;
     // The same checks again, then the burst is marked asked (once) just
     // before the key goes: false with *error when it may not go now.
-    bool claim_key(const KeyItem& it, std::string* error) override;
+    bool claim_key(const KeyItem& it, std::string* error,
+                   const std::function<bool(std::string*)>& take = {}) override;
     // gale-key never got the key: the burst may be asked again.
     void unclaim_key(const KeyItem& it) override;
     // What a y dialog answered n undoes (docs/api.md, qsl and "hold, release,

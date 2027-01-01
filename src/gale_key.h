@@ -391,6 +391,7 @@ public:
         // emcon_period() when the question began. A step's or an ALE call's is
         // set by the caller, before it looks at EMCON and asks the controller.
         uint64_t emcon = 0;
+        bool answered = false;  // its y is in, and waits (answer)
     };
 
     // What the kiosk is given for its y dialog.
@@ -413,6 +414,13 @@ public:
     // step: true takes only a step's token (step_confirm), false only an air or
     // standing one (key_confirm); any other kind is refused and stays held.
     bool take(const std::string& prepare_id, Held& out, std::string* error, bool step = false);
+    // key_confirm's y, which may have to wait for the message store: the same
+    // checks as take, but the token stays held, so EMCON, n, a newer prepare,
+    // its expiry and its connection still void it. A second answer is refused.
+    bool answer(const std::string& prepare_id, Held& out, std::string* error);
+    // An answered token that is still good; false with *error once it is void.
+    // use: it is taken now, and keys.
+    bool answered(const std::string& prepare_id, bool use, std::string* error);
     // Drops a held token, never a step's (step_cancel drops those) nor an ALE
     // call's (ale_call_cancel). False when there was none (unknown, spent or
     // expired). unanswered: the operator's n (key_cancel), told as below; false
@@ -676,7 +684,8 @@ private:
     std::string wav_path(const std::string& burst) const;
     std::string new_id(const char* prefix = "KP-");
     // take, for the kinds `want` names: "step", "ale_call", or "" for air and standing.
-    bool take_kind(const std::string& prepare_id, const std::string& want, Held& out, std::string* error);
+    bool take_kind(const std::string& prepare_id, const std::string& want, Held& out, std::string* error,
+                   bool keep = false);
     void drop_expired();  // caller holds mu_
     // An air token dropped without its y (caller holds mu_): kept for tell_gone.
     void gone(const Held& h, const char* why);

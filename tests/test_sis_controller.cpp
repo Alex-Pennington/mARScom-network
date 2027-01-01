@@ -17,6 +17,7 @@
 #include "check.h"
 #include "services_fixture.h"
 
+#include <sqlite3.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -1136,6 +1137,41 @@ int main() {
         CHECK(wait_for([&] { return s.state(mv) == "sent"; }, 5000));
         CHECK(f.count_reqs() == before + 1);
         CHECK(has(s.events_text(), "on P2"));
+
+        // ---- the channel moves while the y waits for the store: re-asked too
+        {
+            const std::string mw = s.written("FARSTN", "CHANNEL MOVES IN THE WAIT");
+            JsonValue p = parsed(call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", mw}}));
+            const std::string was = str(sub(p, "confirm"), "channel");
+            const std::string to = was == "P2" ? "P1" : "P2";
+            const size_t at = f.count_reqs();
+            s.now = s.now + 2;
+            sqlite3* db = nullptr;
+            CHECK(sqlite3_open(s.core->db_path().c_str(), &db) == SQLITE_OK);
+            sqlite3_busy_timeout(db, 60000);
+            CHECK(sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+            JsonValue r;
+            std::thread t([&] {
+                r = parsed(call(*s.core, {{"cmd", "key_confirm"}, {"prepare_id", str(p, "prepare_id")}, {"confirm", "Y"}}));
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            {
+                std::lock_guard<std::mutex> g(f.mu);
+                f.send_channel["mars"] = to;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            CHECK(sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK);
+            sqlite3_close(db);
+            t.join();
+            CHECK(flag(r, "ok") && r.get("asked") && !flag(r, "asked"));
+            CHECK(str(r, "channel") == to && str(r, "channel_was") == was);
+            CHECK(f.count_reqs() == at && s.state(mw) == "written");
+            std::string why;
+            CHECK(ok(call(*s.core, {{"cmd", "key_cancel"}, {"prepare_id", str(r, "prepare_id")}})));
+            CHECK(s.core->cancel(mw, &why));
+            std::lock_guard<std::mutex> g(f.mu);
+            f.send_channel["mars"] = was;
+        }
 
         // ---- the frame changes after the y's check: the changed bytes are never submitted
         {

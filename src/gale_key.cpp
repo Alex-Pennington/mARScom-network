@@ -974,11 +974,38 @@ std::string dialog_of(const std::string& kind) {
 }
 }  // namespace
 
-bool GaleKey::take_kind(const std::string& prepare_id, const std::string& want, Held& out, std::string* error) {
+bool GaleKey::answer(const std::string& prepare_id, Held& out, std::string* error) {
+    return take_kind(prepare_id, "", out, error, true);
+}
+
+bool GaleKey::answered(const std::string& prepare_id, bool use, std::string* error) {
+    TellGone tg{*this};
+    std::lock_guard<std::mutex> g(mu_);
+    const auto it = held_.find(prepare_id);
+    if (it == held_.end()) {
+        const auto d = emcon_dropped_.find(prepare_id);
+        if (error)
+            *error = d != emcon_dropped_.end() && clock_() <= d->second
+                         ? kEmconSince
+                         : "no such y dialog held (cancelled, used or expired): open it again";
+        return false;
+    }
+    if (clock_() > it->second.until) {
+        gone(it->second, "the y expired unanswered");
+        held_.erase(it);
+        if (error) *error = "that y dialog has expired (gale-key's token lasts 120 s): open it again";
+        return false;
+    }
+    if (use) held_.erase(it);
+    return true;
+}
+
+bool GaleKey::take_kind(const std::string& prepare_id, const std::string& want, Held& out, std::string* error,
+                        bool keep) {
     TellGone tg{*this};
     std::lock_guard<std::mutex> g(mu_);
     auto it = held_.find(prepare_id);
-    if (it == held_.end()) {
+    if (it == held_.end() || it->second.answered) {
         const auto d = emcon_dropped_.find(prepare_id);
         if (error)
             *error = d != emcon_dropped_.end() && clock_() <= d->second
@@ -1012,7 +1039,8 @@ bool GaleKey::take_kind(const std::string& prepare_id, const std::string& want, 
         return false;
     }
     out = it->second;
-    held_.erase(it);
+    if (keep) it->second.answered = true;
+    else held_.erase(it);
     return true;
 }
 
