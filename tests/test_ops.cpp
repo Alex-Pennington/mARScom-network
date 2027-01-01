@@ -354,6 +354,59 @@ int main() {
         sqlite3_close(store);
     }
 
+    // A collective's member that the book doesn't have goes as written, so it
+    // is a call that messages take, or nothing of the send is queued
+    // (mARScom-apps #74). The refusal names it and the collective that holds it.
+    {
+        auto put = [&](const std::string& name, const std::string& members) {
+            return ok(call(a, {{"cmd", "book_put"}, {"world", "mars"}, {"name", name}, {"kind", "collective"},
+                              {"members", members}}));
+        };
+        CHECK(put("SHORTM", "STA-B;AB"));
+        CHECK(put("DIGITM", "12345"));
+        CHECK(put("SPACEM", "STA-B;HAM NOBODY"));
+        CHECK(put("OUTER", "STA-B;SHORTM"));
+        // A call sign and a routing indicator that the book doesn't have.
+        CHECK(put("GOODM", "STA-B;AAR9ZZ;UHAAAA"));
+        auto queued = [&] { return call(a, {{"cmd", "list"}}).get("messages")->arr.size(); };
+        const size_t before = queued();
+        auto refused = [&](const JsonValue& v, const char* holder, const char* member) {
+            std::string all = str(v, "error");
+            if (const JsonValue* i = v.get("issues"))
+                for (const auto& x : i->arr) all += " " + str(x, "text") + " " + str(x, "fix");
+            const bool good =
+                !ok(v) && all.find(std::string(holder) + " lists " + member + ", which messages do not take.") !=
+                              std::string::npos &&
+                all.find(std::string("In BOOK, add ") + member + " with a call of 3 to 12") != std::string::npos &&
+                queued() == before;
+            if (!good) std::cerr << "  not refused for " << member << ": " << all << "\n";
+            return good;
+        };
+        auto send = [&](const char* to) {
+            return call(a, {{"cmd", "send"}, {"service", "mars"}, {"to", to}, {"body", "X\n"}});
+        };
+        auto compose = [&](const char* cmd, const char* to) {
+            return call(a, {{"cmd", cmd}, {"service", "mars"}, {"template", "FREE_FORM"},
+                            {"procedure", "ACP127_PLAINDRESS"}, {"prec", "R"}, {"routing", to},
+                            {"originator", "NCS-A"}, {"from", "NCS-A"}, {"to", "UHAAAA/NET"}, {"class", "UNCLAS"},
+                            {"text", "SHORT MEMBER"}});
+        };
+        CHECK(refused(send("SHORTM"), "SHORTM", "AB"));
+        CHECK(refused(send("DIGITM"), "DIGITM", "12345"));
+        CHECK(refused(send("SPACEM"), "SPACEM", "HAM NOBODY"));
+        CHECK(refused(send("OUTER"), "SHORTM", "AB"));
+        CHECK(refused(compose("compose_send", "SHORTM"), "SHORTM", "AB"));
+        CHECK(refused(compose("compose_send", "DIGITM"), "DIGITM", "12345"));
+        const JsonValue checked = compose("compose_check", "SHORTM");
+        const JsonValue* ready = checked.get("ready");
+        CHECK(ready && !ready->b);
+        CHECK(refused(send("OUTER,GOODM"), "SHORTM", "AB"));
+        const JsonValue sent = send("GOODM");
+        CHECK(ok(sent) && sent.get("ids") && sent.get("ids")->arr.size() == 3);
+        for (const char* name : {"SHORTM", "DIGITM", "SPACEM", "OUTER", "GOODM"})
+            CHECK(ok(call(a, {{"cmd", "book_remove"}, {"name", name}})));
+    }
+
     fs::remove_all(dir);
     return check::report("test_ops");
 }
