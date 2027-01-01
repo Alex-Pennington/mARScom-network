@@ -254,8 +254,12 @@ void Core::tick() {
             return;
         }
     }
-    const auto attempt = std::string(plain ? "sending as plain text" : "sending") + ", attempt " +
+    // A burst that is keyed later can still be refused before its question:
+    // the history says an attempt started, never that it is on the air.
+    const bool later = modem_->keys_later();
+    const auto attempt = std::string(later ? "send attempt " : plain ? "sending as plain text, attempt " : "sending, attempt ") +
                          std::to_string(next->attempts + 1) +
+                         (later ? (plain ? " as plain text, not keyed yet" : ", not keyed yet") : "") +
                          (next->sends ? " (sent " + std::to_string(next->sends) + " time(s) before)" : "");
     if (cfg_.instant_loopback) {
         // This records the attempt, never completion. Commit before the modem

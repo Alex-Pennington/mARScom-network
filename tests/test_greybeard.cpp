@@ -423,6 +423,16 @@ int main() {
         std::string err;
         const std::string one = k.submit("FAR", 'R', "KEY ME", &err, SendOpts::in("mars")), two = k.submit("FAR", 'R', "REFUSE ME", &err, SendOpts::in("mars"));
         CHECK(wait_for([&] { return state(one) == "written" && state(two) == "written"; }, 10000));
+        // Nothing is keyed yet: the history never reads "sending".
+        {
+            bool said = false, sending = false;
+            for (auto& e : k.events(0, 500))
+                if (e.msg_id == one) {
+                    said = said || e.text == "send attempt 1, not keyed yet";
+                    sending = sending || e.text.rfind("sending", 0) == 0;
+                }
+            CHECK(said && !sending);
+        }
         const std::string b1 = burst_of(one), b2 = burst_of(two);
         CHECK(!b1.empty() && fs::exists(fs::path(c.outbox_dir) / b1) && !b2.empty());
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
