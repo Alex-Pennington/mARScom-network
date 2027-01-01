@@ -87,6 +87,7 @@ struct FakeController {
     std::atomic<int> key_ms{0};    // how long a key lasts before its result file comes
     std::atomic<bool> hold_result{false};  // ... and it does not come while this is set
     std::string radio, radio_service = "mars";  // where status says the radio is ("" none)
+    int revoke_not_up = 0;                  // this many revokes are answered "gale-key did not answer"
     std::mutex mu;
     std::vector<JsonValue> got;              // every request, in order
     std::string reported_grants;            // explicit status fixture when set
@@ -231,6 +232,10 @@ struct FakeController {
             return R"({"ok":true})";
         }
         if (cmd == "revoke") {
+            if (revoke_not_up > 0) {
+                --revoke_not_up;
+                return R"x({"ok":false,"reason":"gale-key did not answer (FileNotFoundError)"})x";
+            }
             if (str(req, "mode") == "all") grants.clear();
             else grants.erase(str(req, "mode"));
             return R"({"ok":true})";
@@ -434,6 +439,28 @@ int main() {
         CHECK(!s.core->release_emcon(before, &now) && s.core->emcon());
         CHECK(now.automatic.size() == 1 && now.automatic[0].mode == "ale" && now.automatic[0].source == "grant" &&
               now.automatic[0].service == "mars");
+        f.stop();
+    }
+
+    // ---- a start of the computer: gale-key is not up when the core starts ----
+    {
+        FakeController f;
+        f.sock = sock;
+        f.outbox = base / "notup" / "outbox";
+        f.start();
+        {
+            std::lock_guard<std::mutex> g(f.mu);
+            f.grants = {"ale"};
+            f.revoke_not_up = 3;
+        }
+        Station s(base / "notup", "NCS-A", sock);
+        // Asked again until gale-key answers; the last line says what is true.
+        CHECK(wait_for([&] { return has(s.events_text(), "standing all OFF (the station started again); the controller revoked it"); }, 10000));
+        CHECK(!has(s.events_text(), "did not answer"));
+        {
+            std::lock_guard<std::mutex> g(f.mu);
+            CHECK(f.grants.empty() && f.revoke_not_up == 0);
+        }
         f.stop();
     }
 
