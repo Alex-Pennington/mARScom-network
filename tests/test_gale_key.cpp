@@ -1719,7 +1719,8 @@ int main() {
         s.set_channel(f, "P1");
         auto answers = [&] {
             JsonValue v = parsed(call(*s.core, {{"cmd", "status"}}));
-            const JsonValue* n = sub(v, "keying").get("answers_written");
+            const JsonValue keying = sub(v, "keying");  // sub() returns a copy
+            const JsonValue* n = keying.get("answers_written");
             return n && n->type == JsonValue::Type::Number ? static_cast<int>(n->n) : -1;
         };
         auto grant = [&](const std::string& mode) {
