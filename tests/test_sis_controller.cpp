@@ -1031,10 +1031,15 @@ int main() {
                 {"stopped on the air", "keyed, then cut short: cut: EMCON is on"},
                 {"may have gone out", "EMCON is on: not known, may have gone out. This radio sends nothing now."},
                 {"keyed with a fault", "keyed, then: PTT off is not proved"},
-                {"not keyed", "EMCON is on: the frame was stopped before PTT on, and nothing was keyed"}};
+                {"not keyed", "EMCON is on: the frame was stopped before PTT on, and nothing was keyed"},
+                // The controller's own 5066 link: the core did not ask for ARQ.
+                {"not keyed", "not delivered: this station did not transmit: the radio was not free"},
+                {"may have gone out", "not delivered: this station has no confirmed transmission: no key result"},
+                {"ARQ delivery failed", "not delivered: the far station's node did not respond"}};
+            int n = 0;
             for (const auto& [words, why] : cuts) {
                 f.reject_why = why;
-                const std::string cut = s.written("FARSTN", "CUT " + words);
+                const std::string cut = s.written("FARSTN", "CUT " + std::to_string(++n) + " " + words);
                 CHECK(flag(s.y(cut), "asked"));
                 CHECK(wait_for([&] { return s.state(cut) == "failed"; }, 5000));
                 const auto got = s.core->get(cut);

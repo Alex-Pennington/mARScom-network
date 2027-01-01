@@ -372,10 +372,17 @@ namespace {
 // answer nor BURST.key.json has a field for a cut, so the start of the reason
 // tells it: gale-key writes "cut: <cause>" ("keyed, then cut short: " before it
 // in BURST.key.json), a radio head "cut on the air: <cause>". A part of such a
-// frame, or all of it, went out.
+// frame, or all of it, went out. The controller's 5066 link says "not delivered: <why>"
+// (arq_ctl.py reject_text): the far node did not confirm, and only its own two
+// sentences say whether this station transmitted.
 std::string unsent_words(const std::string& why, bool undelivered) {
     const auto has = [&](const char* s) { return why.find(s) != std::string::npos; };
     const auto starts = [&](const char* s) { return why.rfind(s, 0) == 0; };
+    if (starts("not delivered: ")) {
+        if (starts("not delivered: this station did not transmit: ")) return "not keyed";
+        if (starts("not delivered: this station has no confirmed transmission: ")) return "may have gone out";
+        return "ARQ delivery failed";
+    }
     if (starts("cut on the air: ") || starts("cut: ") || starts("keyed, then cut short: ")) return "stopped on the air";
     // No proof either way: a radio head says so, and gale-key after a restart mid-key.
     if (has("may have gone out") || has("may have partly transmitted")) return "may have gone out";
