@@ -1650,6 +1650,48 @@ int main() {
         f.stop();
     }
 
+    // ---- the result of a cancelled message comes after all: it stays cancelled, and says
+    //      when it can have gone on the air
+    {
+        FakeController f;
+        f.dir = base;
+        f.mode = "hold";
+        f.start({"mars", "amateur"});
+        Station s(base / "CR", base, [](SisLinkConfig& c) { c.settle_retry_ms = 60000; });
+        CHECK(wait_for([&] { return s.link->bound("mars", false); }, 5000));
+        s.core->set_cancel_wait(0);
+        const auto cancelled = [&](const std::string& body) {
+            const std::string m = s.written("FARSTN", body);
+            const size_t n = f.count_reqs();
+            CHECK(flag(s.y(m), "asked"));
+            CHECK(wait_for([&] { return f.count_reqs() == n + 1; }, 5000));
+            std::string why;
+            CHECK(s.core->cancel(m, &why) && s.state(m) == "cancelled");
+            return m;
+        };
+        const auto said = [&](const std::string& m) { return s.core->get(m)->last_error; };
+        const std::vector<std::pair<std::string, std::string>> on_air = {
+            {"stopped on the air", "cut: EMCON is on"},
+            {"may have gone out", "EMCON is on: not known, may have gone out. This radio sends nothing now."},
+            {"keyed with a fault", "keyed, then: PTT off is not proved"},
+            {"ARQ delivery failed", "not delivered: the far station's node did not respond"}};
+        for (const auto& [words, why] : on_air) {
+            const std::string m = cancelled("CANCELLED, THEN " + words);
+            f.reject_why = why;
+            CHECK(f.answer_one(false));
+            CHECK(wait_for([&] { return has(said(m), words + ": "); }, 5000));
+            CHECK(s.state(m) == "cancelled" && has(said(m), "cancelled by ") && has(said(m), why.substr(0, 30)));
+        }
+        // Unknown first, then "not keyed": the note that the result is unknown goes.
+        const std::string m = cancelled("CANCELLED, UNKNOWN, THEN NOT KEYED");
+        CHECK(wait_for([&] { return has(said(m), kSisResultUnknown); }, 10000));
+        f.reject_why = "EMCON is on: the frame was stopped before PTT on, and nothing was keyed";
+        CHECK(f.answer_one(false));
+        CHECK(wait_for([&] { return !has(said(m), kSisResultUnknown); }, 5000));
+        CHECK(s.state(m) == "cancelled" && has(said(m), "cancelled by ") && !has(said(m), "not keyed"));
+        f.stop();
+    }
+
     // ---- the bound MTU governs: a controller binding 1024 refuses 1500 bytes before the y
     {
         FakeController f;

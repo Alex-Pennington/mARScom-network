@@ -433,15 +433,29 @@ void Core::handle_key_result(const std::string& burst, bool keyed, const std::st
         return;
     }
     y_undo_.erase(m->id);  // its result is in: no y of it is answered n now
-    // Cancelled while the controller had it (no result came in time), and it
-    // keyed after all: it was transmitted, and the state says so. Nothing more
-    // is sent: no acknowledgement is waited for.
-    if (keyed && m->state == "cancelled") {
+    // Cancelled while the controller had it (no result came in time), and its
+    // result comes now.
+    if (m->state == "cancelled") {
         // The note that its result was unknown is no longer true.
-        if (auto at = m->last_error.find(std::string("; ") + kSisResultUnknown); at != std::string::npos)
-            store_.set_state(m->id, "cancelled", m->last_error.substr(0, at));
-        store_.mark_sent(m->id, 0, delivered);
-        log(m->id, burst + " " + kd + ": it was transmitted before the cancel could apply, so it is shown as sent");
+        std::string note = m->last_error;
+        const std::string unknown_note = std::string("; ") + kSisResultUnknown;
+        if (auto at = note.find(unknown_note); at != std::string::npos) note.erase(at, unknown_note.size());
+        // Keyed after all: it was transmitted, and the state says so. Nothing
+        // more is sent: no acknowledgement is waited for.
+        if (keyed) {
+            if (note != m->last_error) store_.set_state(m->id, "cancelled", note);
+            store_.mark_sent(m->id, 0, delivered);
+            log(m->id, burst + " " + kd + ": it was transmitted before the cancel could apply, so it is shown as sent");
+            return;
+        }
+        // A failure that can have gone on the air: the message says so. It
+        // stays cancelled, so nothing sends it again.
+        if (failure != "not keyed") {
+            const std::string words = "; " + failure + ": " + (why.empty() ? by + " gave no reason" : why);
+            if (note.find(words) == std::string::npos) note += words;
+        }
+        if (note != m->last_error) store_.set_state(m->id, "cancelled", note);
+        log(m->id, burst + " " + said + " (it stays cancelled)");
         return;
     }
     // A message failed as "result unknown" is still this burst's, and its
