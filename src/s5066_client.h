@@ -193,6 +193,7 @@ struct SisIndication {
 struct SisSend {
     std::string service, burst, msg_id, frame, sha256;
     std::string payload_mode, arq_peer;
+    std::string to;          // the message's recipient, told to the controller with every send
     bool automatic = false;  // SAP 14, else SAP 13
     uint8_t priority = 0;    // 0-15 (A.2.1.6 (2))
     // ARQ (transmission mode 1, client delivery confirm): the controller's 5066

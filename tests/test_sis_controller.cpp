@@ -149,8 +149,12 @@ struct FakeController {
         std::string check;  // JSON text of the entry's content check; "" for none (an older gale-rx)
     };
     std::vector<Heard> heard;
+    bool repeats_recipient = true;  // false: an older controller, which ignores the field
+    bool promote = false;           // a non-ARQ request went on the 5066 link: status.last says delivered, by ARQ
+    bool needs_modes = false;       // it refuses metadata for a service with no payload modes, as an older one does
     bool status_silent = false;  // status gets no answer
     std::function<void()> on_status;  // run once, as the next status arrives (under no lock)
+    std::function<void()> after_metadata;  // moved to on_status when metadata arrives: run at the status after it
     std::atomic<bool> run{false};
     std::vector<int> lfds;
     std::vector<std::string> lnames;  // the service of each SIS listener ("" the local socket)
@@ -320,11 +324,18 @@ struct FakeController {
                 reply = str(req, "token") == "TOK-STANDING-1" ? R"({"ok":true})"
                                                               : R"({"ok":false,"reason":"grant needs the standing prepare's token"})";
             else if (cmd == "sis_payload_mode") {
+                if (after_metadata) std::swap(on_status, after_metadata);
                 const auto* sap = req.get("sap");
                 const bool automatic = sap && sap->type == JsonValue::Type::Number && sap->n == 14;
+                JsonWriter w;
+                w.begin_object().field("ok", true);
+                if (repeats_recipient) w.field("recipient", str(req, "recipient"));
+                w.end_object();
                 reply = str(req, "sha256").size() == 64 && (!automatic || !str(req, "standing").empty())
-                            ? R"({"ok":true})"
+                            ? w.str()
                             : R"({"ok":false,"reason":"submission metadata is incomplete"})";
+                if (needs_modes && !automatic && str(req, "payload_mode").empty() && str(req, "arq_peer").empty())
+                    reply = R"({"ok":false,"reason":"payload mode is not configured for this service"})";
             } else if (cmd == "revoke") reply = R"({"ok":true})";
             else reply = R"({"ok":false,"reason":"not a request the core sends"})";
         }
@@ -342,7 +353,8 @@ struct FakeController {
             .field("sha256", sha)
             .field("service", r.service)
             .field("channel", send_channel[r.service])
-            .field("result", !confirm ? "refused" : r.p.service.tx_mode == s5066::kArq ? "delivered" : "keyed")
+            .field("result", !confirm ? "refused" : promote || r.p.service.tx_mode == s5066::kArq ? "delivered" : "keyed")
+            .field("arq", promote || r.p.service.tx_mode == s5066::kArq)
             .field("why", confirm ? std::string() : reject_why)
             .end_object();
         last.insert(last.begin(), e.str());
@@ -1107,6 +1119,83 @@ int main() {
         check_mode("LABEL", true);
         check_mode("REPLY", true);
         check_mode("ABSENT", false);  // only listed on another service
+
+        // ---- the recipient (mARScom-web #11): told to the controller with every send
+        auto told = [&] {
+            std::lock_guard<std::mutex> g(f.mu);
+            for (auto j = f.json.rbegin(); j != f.json.rend(); ++j)
+                if (str(*j, "cmd") == "sis_payload_mode") return str(*j, "arq_peer") + "/" + str(*j, "recipient");
+            return std::string("no metadata");
+        };
+        CHECK(told() == "/ABSENT");
+        check_mode("REPLY", true);
+        CHECK(told() == "REPLY/REPLY");
+        // An older controller does not repeat it, and would send on its link: not handed down
+        // while a link to another station is up. The message stays, for a later y.
+        for (const bool needs_modes : {false, true}) {
+            {
+                std::lock_guard<std::mutex> g(f.mu);
+                f.repeats_recipient = false;
+                f.needs_modes = needs_modes;
+            }
+            check_mode("REPLY", true);
+            const size_t n = f.count_reqs();
+            const std::string el = s.written("ABSENT", "ANOTHER STATION", "amateur");
+            const JsonValue no = s.y(el);
+            CHECK(!flag(no, "ok") && has(str(no, "error"), "End that link, then send the message again"));
+            CHECK(f.count_reqs() == n && s.state(el) == "written");
+            CHECK(wait_for([&] { return s.link->bound("amateur", false); }, 5000));
+            {
+                std::lock_guard<std::mutex> g(f.mu);
+                f.linked = R"([{"service":"mars","to":"peer","arq":true}])";
+            }
+            s.y(el);  // its link is ended: the same message goes now
+            CHECK(wait_for([&] { return f.count_reqs() == n + 1; }, 5000));
+            CHECK(f.req(n).p.service.tx_mode == s5066::kNonArqBroadcast);
+            CHECK(f.answer_one(true));
+            CHECK(wait_for([&] { return s.state(el) == "sent"; }, 5000));
+            std::lock_guard<std::mutex> g(f.mu);
+            f.repeats_recipient = true;
+            f.needs_modes = false;
+            f.linked = R"([{"service":"amateur","to":"label","addresses":["label","rEpLy"],"arq":true}])";
+        }
+        // An older controller, and EMCON comes while the core reads its links: nothing is handed down.
+        {
+            const std::string em = s.written("ABSENT", "EMCON DURING THE READ", "amateur");
+            const size_t n = f.count_reqs();
+            {
+                std::lock_guard<std::mutex> g(f.mu);
+                f.repeats_recipient = false;
+                f.linked = "[]";
+                f.after_metadata = [&] { s.gk->drop_for_emcon(); };
+            }
+            const JsonValue no = s.y(em);
+            CHECK(!flag(no, "ok") && has(str(no, "error"), "EMCON was switched on after this question"));
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            CHECK(f.count_reqs() == n && s.state(em) == "written");
+            std::string why;
+            CHECK(s.core->cancel(em, &why));
+            CHECK(wait_for([&] { return s.link->bound("amateur", false); }, 5000));
+            std::lock_guard<std::mutex> g(f.mu);
+            f.repeats_recipient = true;
+        }
+        // The controller sent a non-ARQ request on its link by itself: shown as the link gives it.
+        {
+            const size_t n = f.count_reqs();
+            const std::string pr = s.written("ABSENT", "PROMOTED", "amateur");
+            s.y(pr);
+            CHECK(wait_for([&] { return f.count_reqs() == n + 1; }, 5000));
+            const auto sent = f.req(n);
+            CHECK(sent.p.service.tx_mode == s5066::kNonArqBroadcast);
+            {
+                std::lock_guard<std::mutex> g(f.mu);
+                f.promote = true;
+            }
+            CHECK(f.answer_one(true));
+            CHECK(wait_for([&] { return s.state(pr) == "delivered"; }, 5000));
+            std::lock_guard<std::mutex> g(f.mu);
+            f.promote = false;
+        }
         {
             std::lock_guard<std::mutex> g(f.mu);
             f.linked = "[]";

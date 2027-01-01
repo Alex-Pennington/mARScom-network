@@ -499,7 +499,7 @@ bool SisControllerLink::submit(const SisSend& s, std::string* why, const ModeMet
                                                    controller_service_type(s.arq), cfg_.ttl_seconds, s.frame);
     // Publish the mode immediately before its U_PDU, holding the connection
     // lock so another submission cannot interleave with the pair.
-    if (s.automatic || c->mode_metadata || !s.payload_mode.empty() || !s.arq_peer.empty()) {
+    if (s.automatic || c->mode_metadata || !s.payload_mode.empty() || !s.arq_peer.empty() || !s.to.empty()) {
         if (!metadata) return fail("no payload mode metadata transport");
         if (!metadata(c->sap, why)) {
             // A lost control reply may leave a registration at the controller.
