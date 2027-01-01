@@ -358,6 +358,47 @@ static void service_mismatch(const fs::path& dir) {
     a.stop();
 }
 
+// The book keeps a station whose call messages do not take. No message of the
+// operator's goes to it, but a message received from it is receipted as before.
+static void short_call_receipt(const fs::path& dir) {
+    fs::create_directories(dir);
+    auto ma = std::make_unique<LoopbackModem>(0);
+    auto mb = std::make_unique<LoopbackModem>(0);
+    LoopbackModem::share({ma.get(), mb.get()});
+    auto cfg = [&](const std::string& station) {
+        CoreConfig c{station, (dir / (station + ".db")).string(), 3, 1, true};
+        c.rx_service = "amateur";
+        const fs::path own = dir / (station + "-own.txt");
+        std::ofstream(own) << station << "\n";
+        c.own_address_files["amateur"] = own.string();
+        return c;
+    };
+    Core a(cfg("AB"), std::move(ma));
+    Core b(cfg("TEST-RXB"), std::move(mb));
+    a.set_services(test_services_with_amateur_key_policy());
+    b.set_services(test_services_with_amateur_key_policy());
+    auto book = std::make_shared<Ops>("TEST-RXB", (dir / "TEST-RXB.db").string());
+    std::string e;
+    BookEntry two;
+    two.name = "TWO";
+    two.call = two.ale = "AB";
+    two.world = "amateur";
+    CHECK(book->book_put(two, &e));
+    b.set_ops(book);
+    start_released(a);
+    start_released(b);
+    CHECK(b.submit("AB", 'R', "TO A SHORT CALL", &e, SendOpts::in("amateur")).empty() &&
+          has(e, "TWO has the call AB"));
+    const auto sent = a.submit("TEST-RXB", 'R', acp127_fixture("TEST-RXB", "AB", "0051", "FROM A SHORT CALL"), &e,
+                               SendOpts::in("amateur"));
+    CHECK(!sent.empty() && wait_for([&] { auto m = b.get(sent); return m && m->state == "received"; }));
+    const JsonValue q = call(b, {{"cmd", "qsl"}, {"id", sent}, {"send", "Y"}});
+    CHECK(flag(q, "sent") && !str(q, "out_id").empty());
+    if (!flag(q, "sent")) std::cerr << "  qsl: " << str(q, "error") << str(q, "not_sent") << "\n";
+    b.stop();
+    a.stop();
+}
+
 int main() {
     fs::path dir = fs::temp_directory_path() / ("pna_rb_" + std::to_string(::getpid()));
     fs::remove_all(dir);
@@ -665,6 +706,7 @@ int main() {
     repeated_copies(dir / "amateur", "amateur");
     repeated_copies(dir / "mars", "mars");
     service_mismatch(dir / "mismatch");
+    short_call_receipt(dir / "short");
     for (const bool instant : {false, true})
         for (const bool receipt_first : {false, true})
             early_ack(dir / ("early-" + std::to_string(instant) + std::to_string(receipt_first)), instant,

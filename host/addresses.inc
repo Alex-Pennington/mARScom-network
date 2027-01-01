@@ -20,6 +20,16 @@ bool Ops::book_put(BookEntry e, std::string* error) {
     if (e.kind == "station") {
         if (e.call.empty()) e.call = e.name;
         if (!valid_call(e.call)) return fail("call: 2 to 12 letters, digits or -");
+        // A message goes only to a call that the message rules take. A short
+        // one is kept for ALE calls (its ALE address given, or heard on the
+        // air), and an entry that has it now keeps it.
+        if (!compose::own_call(e.call)) {
+            if (e.source == "heard" && e.ale.empty() && chars_ok(e.call, "@?")) e.ale = e.call;
+            const auto old = book_get(e.name);
+            if (e.ale.empty() && !(old && old->call == e.call))
+                return fail("call: 3 to 12 of A-Z, 0-9 and -, with at least one letter, no - first or last, not "
+                            "ALL. For ALE calls only, give the ALE address too");
+        }
         if (!e.members.empty()) return fail("members: only a collective has members");
     } else if (e.kind == "collective") {
         if (e.members.empty()) return fail("members: a collective needs at least one");
@@ -76,6 +86,19 @@ std::optional<BookEntry> Ops::book_find(const std::string& any) {
     s.bind(1, k);
     if (!s.step()) return std::nullopt;
     return row_entry(s);
+}
+
+std::optional<BookEntry> Ops::message_blocked(const std::string& to) {
+    const std::string k = book_key(to);
+    if (k.empty() || k == "ALL") return std::nullopt;  // the broadcast, not a station
+    std::lock_guard<std::recursive_mutex> g(mu_);
+    Stmt s(db_, "SELECT name, kind, call, ri, ale, members, note, source, world FROM book"
+                " WHERE kind = 'station' AND call = ?1 ORDER BY name LIMIT 1");
+    s.bind(1, k);
+    if (s.step()) return compose::own_call(k) ? std::nullopt : std::optional<BookEntry>(row_entry(s));
+    auto e = book_get(k);
+    if (e && e->kind == "station" && !compose::own_call(e->call)) return e;
+    return std::nullopt;
 }
 
 std::string Ops::unique_station_call(const std::string& address) {

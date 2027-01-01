@@ -12,6 +12,7 @@
 #include "../src/json.h"
 #include "../src/keys.h"
 #include "../src/loopback_modem.h"
+#include "../src/ops.h"
 #include "check.h"
 #include <sqlite3.h>
 #include "services_fixture.h"
@@ -206,6 +207,41 @@ int main() {
         engine.pump();
         CHECK(count() == 3);
         sqlite3_close(audit);
+    }
+    // A station whose call messages do not take is in the book: a machine
+    // answer to what it sent still goes back to it.
+    {
+        auto mx = std::make_unique<LoopbackModem>(0);
+        auto my = std::make_unique<LoopbackModem>(0);
+        LoopbackModem::share({mx.get(), my.get()});
+        const auto path = (dir / "short.db").string();
+        Core bbs_core(mars_link(CoreConfig{"AAM499", path, 3, 1, true}), std::move(mx));
+        Core shortcall(mars_link(CoreConfig{"AB", (dir / "ab.db").string(), 3, 1, true}), std::move(my));
+        bbs_core.set_services(test_services());
+        shortcall.set_services(test_services());
+        auto book = std::make_shared<Ops>("AAM499", path);
+        BookEntry two;
+        two.name = "TWO";
+        two.call = two.ale = "AB";
+        two.world = "mars";
+        std::string why;
+        CHECK(book->book_put(two, &why));
+        bbs_core.set_ops(book);
+        start_released(bbs_core);
+        start_released(shortcall);
+        CHECK(bbs_core.submit("AB", 'R', "OPERATOR TRAFFIC", &why, SendOpts::in("mars")).empty() &&
+              why.find("TWO has the call AB") != std::string::npos);
+        bbs::Engine& engine = bbs::engine(bbs_core);
+        CHECK(ok(call(bbs_core, {{"cmd", "bbs_set"}, {"machine_mode", "true"}, {"ack_delay_ms", "0"},
+                                 {"commands_ct_only", "false"}})));
+        CHECK(!shortcall.submit("AAM499", 'R', chat("AAM499-CM", "AB", "VER"), &why, SendOpts::in("mars")).empty());
+        CHECK(wait_for([&] {
+            engine.pump();
+            return out_to(bbs_core, "AB").size() == 1;
+        }));
+        bbs::stop(bbs_core);
+        bbs_core.stop();
+        shortcall.stop();
     }
     auto ma = std::make_unique<LoopbackModem>(0);
     auto mb = std::make_unique<LoopbackModem>(0);

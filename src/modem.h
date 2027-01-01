@@ -72,6 +72,9 @@ public:
     // Starts transmitting bytes. Returns false if it could not start; on true,
     // on_tx_done follows later.
     virtual bool send(const std::string& bytes) = 0;
+    // True when send() hands the bytes to be keyed later (a burst file), so
+    // nothing is on the air yet when it returns.
+    virtual bool keys_later() const { return false; }
     // Short text for status, e.g. "MS-DMT 127.0.0.1:4998/4999 600S".
     virtual std::string describe() const = 0;
     // True for a modem that asks Callbacks::stored and gives again what was
