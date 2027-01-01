@@ -366,6 +366,24 @@ void Core::no_grant_for(const std::string& service, const std::string& why) {
                     " any more; the operator's y turns it on again");
 }
 
+namespace {
+// The words in front of the controller's reason for a frame that did not go out
+// whole. "not keyed" is said only where nothing went on the air. Neither the SIS
+// answer nor BURST.key.json has a field for a cut, so the start of the reason
+// tells it: gale-key writes "cut: <cause>" ("keyed, then cut short: " before it
+// in BURST.key.json), a radio head "cut on the air: <cause>". A part of such a
+// frame, or all of it, went out.
+std::string unsent_words(const std::string& why, bool undelivered) {
+    const auto has = [&](const char* s) { return why.find(s) != std::string::npos; };
+    const auto starts = [&](const char* s) { return why.rfind(s, 0) == 0; };
+    if (starts("cut on the air: ") || starts("cut: ") || starts("keyed, then cut short: ")) return "stopped on the air";
+    // No proof either way: a radio head says so, and gale-key after a restart mid-key.
+    if (has("may have gone out") || has("may have partly transmitted")) return "may have gone out";
+    if (starts("keyed, then: ")) return "keyed with a fault";
+    return undelivered ? "ARQ delivery failed" : "not keyed";
+}
+}  // namespace
+
 void Core::handle_key_result(const std::string& burst, bool keyed, const std::string& why, const std::string& by,
                              bool delivered, bool undelivered) {
     StoreTurn g(*this, Turn::traffic);
@@ -385,7 +403,7 @@ void Core::handle_key_result(const std::string& burst, bool keyed, const std::st
     // From the station controller a keyed result's why names the channel it keyed on.
     const bool sis = by != "gale-key";
     const std::string kd = "keyed by " + by + (sis && keyed && !why.empty() ? " on " + why : std::string());
-    const std::string failure = undelivered ? "ARQ delivery failed" : "not keyed";
+    const std::string failure = unsent_words(why, undelivered);
     const std::string said = keyed ? kd : failure + " by " + by + ": " + (why.empty() ? "no reason given" : why);
     // Count reported keys for usage statistics regardless of message state.
     if (keyed) {

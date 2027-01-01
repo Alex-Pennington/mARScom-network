@@ -1017,6 +1017,33 @@ int main() {
         CHECK(m && has(m->last_error, "not keyed: refused: channel P1: passband outside the data segments"));
         CHECK(!s.in_outbox(rj_burst));  // a reject is final too
 
+        // ---- a frame cut ON THE AIR is not "not keyed": a part of it went out.
+        // The reasons are the controller's own, for a gale-key radio and for a
+        // radio head. The message is failed, so only a requeue sends it again.
+        {
+            const std::string was = f.reject_why;
+            const std::vector<std::pair<std::string, std::string>> cuts = {
+                {"stopped on the air", "cut: EMCON is on"},
+                {"stopped on the air",
+                 "cut on the air: EMCON is on. Part or all of the frame may have gone out. PTT is off (the Pi's pin "
+                 "reads low)."},
+                {"stopped on the air", "cut: playback deadline 30 s"},
+                {"stopped on the air", "keyed, then cut short: cut: EMCON is on"},
+                {"may have gone out", "EMCON is on: not known, may have gone out. This radio sends nothing now."},
+                {"keyed with a fault", "keyed, then: PTT off is not proved"},
+                {"not keyed", "EMCON is on: the frame was stopped before PTT on, and nothing was keyed"}};
+            for (const auto& [words, why] : cuts) {
+                f.reject_why = why;
+                const std::string cut = s.written("FARSTN", "CUT " + words);
+                CHECK(flag(s.y(cut), "asked"));
+                CHECK(wait_for([&] { return s.state(cut) == "failed"; }, 5000));
+                const auto got = s.core->get(cut);
+                CHECK(got && has(got->last_error, words + ": ") && has(got->last_error, why.substr(0, 30)));
+                if (words != "not keyed") CHECK(got && !has(got->last_error, "not keyed"));
+            }
+            f.reject_why = was;
+        }
+
         // ---- the status strip's usage counts the controller's keys: two keyed
         //      (one in each service), the refused one not.
         {
