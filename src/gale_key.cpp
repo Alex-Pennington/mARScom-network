@@ -1861,9 +1861,15 @@ GaleKeyReply GaleKey::status() {
 
 // ------------------------------------------------------------------ link = controller
 
+void GaleKey::set_shown(std::function<std::string(const std::string&)> f) {
+    shown_ = std::move(f);
+    if (sis_) sis_->set_shown(shown_);
+}
+
 void GaleKey::set_sis(std::shared_ptr<SisControllerLink> sis) {
     sis_ = std::move(sis);
     if (!sis_) return;
+    sis_->set_shown(shown_);
     {
         std::lock_guard<std::mutex> g(mu_);
         settle_wait_s_ = sis_->config().settle_wait_s;

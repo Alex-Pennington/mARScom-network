@@ -671,7 +671,7 @@ public:
     // table's automatic_modes, and the service worked (set by the core).
     // The name a note or an error gives a service (the core's shown_service).
     // Set before use; unset, the id as it is.
-    void set_shown(std::function<std::string(const std::string&)> f) { shown_ = std::move(f); }
+    void set_shown(std::function<std::string(const std::string&)> f);
     void set_standing_check(std::function<std::string(const std::string&, const std::string&)> f) {
         allow_standing_ = std::move(f);
     }

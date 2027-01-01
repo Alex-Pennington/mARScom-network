@@ -2646,6 +2646,24 @@ int main() {
         std::string rep = call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", id}});
         CHECK(!ok(rep) && has(str(parsed(rep), "error"), "not prepared"));
         CHECK(s.state(id) == "written");
+        // The operator reads plain words and no path (mARScom-web#67).
+        const std::string said = "no station controller answers for the amateur service: ";
+        CHECK(wait_for([&] { return has(s.events_text(), said + "your messages in it are not sent until one does"); }, 5000));
+        CHECK(wait_for([&] { return has(s.events_text(), "service: nothing automatic is sent in it until one does"); }, 5000));
+        CHECK(!has(s.events_text(), empty.string()));
+        SisSend send;
+        send.service = "amateur";
+        std::string why;
+        CHECK(!s.link->submit(send, &why));
+        CHECK(why == said + "this message is not sent");
+        send.service = "mars";
+        send.automatic = true;
+        CHECK(!s.link->submit(send, &why));
+        CHECK(why == "no station controller answers for the mars service: nothing automatic is sent in it");
+        // The name comes from outside: the link has no service tables of its own.
+        s.link->set_shown([](const std::string&) { return std::string("SHOWN"); });
+        CHECK(!s.link->submit(send, &why));
+        CHECK(why == "no station controller answers for the SHOWN service: nothing automatic is sent in it");
     }
 
     fs::remove_all(base);

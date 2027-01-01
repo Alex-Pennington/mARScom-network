@@ -220,6 +220,8 @@ public:
     SisControllerLink(const SisControllerLink&) = delete;
     SisControllerLink& operator=(const SisControllerLink&) = delete;
 
+    // The name a note or a refusal gives a service; unset, the id as it is.
+    void set_shown(std::function<std::string(const std::string&)> f);
     // Before start: a connection for this service's operator sender, and one
     // for its automatic sender when automatic is set.
     void add(const std::string& service, bool automatic, bool mode_metadata = false);
@@ -257,6 +259,7 @@ private:
         uint8_t sap = 0;
         int fd = -1;
         bool bound = false;
+        bool answers = false;  // the last connect to the controller's socket worked
         bool mode_metadata = false;
         uint16_t mtu = 0;
         s5066::Reader reader;
@@ -287,6 +290,7 @@ private:
     Result on_result_;
     std::function<void(const std::string&)> log_;
     mutable std::mutex mu_;
+    std::function<std::string(const std::string&)> shown_ = [](const std::string& id) { return id; };  // mu_
     std::vector<std::unique_ptr<Conn>> conns_;
     std::atomic<bool> running_{false};
     std::thread worker_;
