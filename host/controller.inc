@@ -430,6 +430,9 @@ void Core::handle_key_result(const std::string& burst, bool keyed, const std::st
     // keyed after all: it was transmitted, and the state says so. Nothing more
     // is sent: no acknowledgement is waited for.
     if (keyed && m->state == "cancelled") {
+        // The note that its result was unknown is no longer true.
+        if (auto at = m->last_error.find(std::string("; ") + kSisResultUnknown); at != std::string::npos)
+            store_.set_state(m->id, "cancelled", m->last_error.substr(0, at));
         store_.mark_sent(m->id, 0, delivered);
         log(m->id, burst + " " + kd + ": it was transmitted before the cancel could apply, so it is shown as sent");
         return;
@@ -487,8 +490,16 @@ void Core::handle_key_unknown(const std::string& burst, const std::string& why) 
         log("", burst + ": " + said + " (an ack, an orderwire or traffic no longer held)");
         return;
     }
-    // Cancelled while the controller had it: "cancelled" would say it was not sent.
-    if (m->state != "written" && m->state != "cancelled") {
+    // Cancelled while the controller had it: it stays cancelled, as a failed
+    // message is one the core may send again by itself (the BBS calls the
+    // rule's next address). The reason says it may have been transmitted.
+    if (m->state == "cancelled") {
+        if (m->last_error.find(why) == std::string::npos)
+            store_.set_state(m->id, "cancelled", m->last_error.empty() ? why : m->last_error + "; " + why);
+        log(m->id, burst + ": " + said + "; it stays cancelled: " + why);
+        return;
+    }
+    if (m->state != "written") {
         log(m->id, burst + ": " + said + " (it is " + m->state + " now, so nothing changes)");
         return;
     }

@@ -1597,6 +1597,54 @@ int main() {
         f.stop();
     }
 
+    // ---- cancelled while the controller had it, then the result is unknown: it stays
+    //      cancelled, so the BBS does not send a new copy to the rule's next address
+    {
+        FakeController f;
+        f.dir = base;
+        f.mode = "hold";
+        f.start({"mars", "amateur"});
+        Station s(base / "CU", base, [](SisLinkConfig& c) { c.settle_retry_ms = 60000; });
+        CHECK(wait_for([&] { return s.link->bound("mars", false); }, 5000));
+        bbs::Engine& engine = bbs::engine(*s.core);
+        CHECK(ok(call(*s.core, {{"cmd", "route_set"}, {"service", "mars"}, {"match", "UHW"}, {"route", "ALE WEST"},
+                                {"ale", "FARSTN,FARTWO"}})));
+        const std::string m = s.written("FARSTN", "ROUTED, CANCELLED, RESULT UNKNOWN");
+        const auto routed = [&] {
+            JsonValue r = parsed(call(*s.core, {{"cmd", "route_list"}}));
+            const JsonValue* rows = r.get("routed");
+            return rows && rows->is_array() && !rows->arr.empty() ? rows->arr[0] : JsonValue();
+        };
+        {
+            // The BBS row of a routed message whose copy to the first address is this one.
+            sqlite3* db = nullptr;
+            CHECK(sqlite3_open((s.dir / "AAA.db").string().c_str(), &db) == SQLITE_OK);
+            sqlite3_busy_timeout(db, 5000);
+            const std::string sql =
+                "INSERT INTO bbs_routed (msg_id, rule, state, out_id, due, at) SELECT 'ROUTED-1', id, 'queued', '" + m +
+                "', 0, 0 FROM bbs_rule LIMIT 1";
+            CHECK(sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+            CHECK(sqlite3_changes(db) == 1);
+            sqlite3_close(db);
+        }
+        s.core->set_cancel_wait(0);
+        CHECK(flag(s.y(m), "asked"));
+        CHECK(wait_for([&] { return f.count_reqs() == 1; }, 5000));
+        CHECK(ok(call(*s.core, {{"cmd", "cancel"}, {"id", m}})) && s.state(m) == "cancelled");
+        CHECK(wait_for([&] { return has(s.events_text(), "it stays cancelled: result unknown"); }, 10000));
+        engine.pump();
+        CHECK(s.state(m) == "cancelled");
+        CHECK(has(s.core->get(m)->last_error, "cancelled by ") && has(s.core->get(m)->last_error, kSisResultUnknown));
+        CHECK(str(routed(), "state") == "queued" && num(routed(), "ale_pos") == 0);
+        CHECK(!has(s.events_text(), "calling FARTWO"));
+        CHECK(s.core->list(100).size() == 1 && f.count_reqs() == 1);  // no new copy, nothing handed down again
+        // The answer comes late and says keyed: it is shown as sent, and the note is gone.
+        CHECK(f.answer_one(true));
+        CHECK(wait_for([&] { return s.state(m) == "sent"; }, 3000));
+        CHECK(!has(s.core->get(m)->last_error, kSisResultUnknown));
+        f.stop();
+    }
+
     // ---- the bound MTU governs: a controller binding 1024 refuses 1500 bytes before the y
     {
         FakeController f;
