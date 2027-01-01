@@ -144,6 +144,30 @@ int main() {
     CHECK(call(a, {{"cmd", "book_export"}}).get("csv")->s.find("EXER NET,collective,,,,STA-B;STATION C") !=
           std::string::npos);
 
+    // A new call is one that the message rules take; a shorter one is kept for
+    // ALE calls only, and the list says that no message goes to it.
+    {
+        auto put = [&](const std::string& name, const std::string& ale) {
+            return call(a, {{"cmd", "book_put"}, {"world", "mars"}, {"name", name}, {"ale", ale}});
+        };
+        auto takes = [&](const char* name) {
+            const JsonValue g = call(a, {{"cmd", "book_get"}, {"name", name}});
+            const JsonValue* m = ok(g) ? first(g, "entries").get("messages") : nullptr;
+            return m && m->b;
+        };
+        for (const char* bad : {"AB", "1234", "-AB", "AB-", "ALL"}) {
+            r = put(bad, "");
+            CHECK(!ok(r) && str(r, "error").find("call: 3 to 12") == 0);
+        }
+        JsonValue imp = call(a, {{"cmd", "book_import"}, {"csv", "name,kind,call\nQQ,station,\n"}, {"service", "mars"}});
+        CHECK(num(imp, "imported") == 0);
+        CHECK(ok(put("AB", "AB")) && !takes("AB") && takes("STA-D"));
+        // The entry as it is in the book stays, also with no ALE address.
+        CHECK(ok(put("AB", "")) && !takes("AB"));
+        CHECK(!ok(call(a, {{"cmd", "book_put"}, {"world", "mars"}, {"name", "AB"}, {"call", "CD"}})));
+        CHECK(ok(call(a, {{"cmd", "book_remove"}, {"name", "AB"}})));
+    }
+
     // Operator on duty, then the exercise net opens on the collective.
     CHECK(ok(call(a, {{"cmd", "duty_on"}, {"operator", "op1"}})));
     CHECK(!ok(call(a, {{"cmd", "duty_on"}, {"operator", "op2"}})));

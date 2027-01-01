@@ -751,7 +751,7 @@ void book_writes_while_traffic_runs() {
     // At least 500 writes, and on while the traffic has not had its share.
     for (int i = 0; (i < 500 || sent < 50) && !refused; ++i) {
         BookEntry e;
-        e.name = "N" + std::to_string(i % 500);
+        e.name = "STN" + std::to_string(i % 500);  // a call that the message rules take
         e.kind = "station";
         e.world = "mars";
         std::string why;
@@ -790,7 +790,7 @@ void traffic_around_a_large_import() {
     release_emcon(core);
 
     std::string csv = "name,kind,service\n";
-    for (int i = 0; i < 20000; ++i) csv += "M" + std::to_string(i) + ",station,mars\n";
+    for (int i = 0; i < 20000; ++i) csv += "STN" + std::to_string(i) + ",station,mars\n";
 
     std::atomic<bool> stop{false}, imported{false};
     std::atomic<int> sent{0};
