@@ -59,6 +59,19 @@ inline std::shared_ptr<const pna::Services> test_services_with_amateur_key_polic
     return pna::Services::from_texts({{"amateur", amateur}, {"mars", read("mars")}}, nullptr);
 }
 
+// The same tables with a message format left out of the mars one, so that the
+// queue refuses a message of that format.
+inline std::shared_ptr<const pna::Services> test_services_without(const std::vector<std::string>& formats) {
+    const auto read = [](const std::string& service) {
+        std::ifstream in(test_services_source_dir() + "/" + service + ".json");
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    std::string mars = read("mars");
+    for (const std::string& f : formats)
+        if (const auto at = mars.find("\"" + f + "\", "); at != std::string::npos) mars.erase(at, f.size() + 4);
+    return pna::Services::from_texts({{"amateur", read("amateur")}, {"mars", mars}}, nullptr);
+}
+
 // A copy of the fixture tables, mode 0644, in this process's own temp
 // directory: the tests never depend on the checkout's umask. The loader stays
 // as strict as on a station. Removed when the process ends.

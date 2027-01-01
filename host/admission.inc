@@ -137,50 +137,60 @@ std::string Core::submit(const std::string& to, char prec, const std::string& bo
     return admit(to, prec, body, error, o, {});
 }
 
+std::string Core::send_refusal(const std::string& to, char prec, const std::string& body, const SendOpts& o,
+                               Route* route, std::string* source) {
+    if (!valid_station(to)) return "station must be 1-16 characters of A-Z, 0-9 or '-'";
+    if (to == cfg_.station) return "that is this station";
+    if (is_broadcast(cfg_.station)) return "this station can't be called ALL: ALL is the broadcast address";
+    if (!valid_prec(prec)) return "precedence must be Z, O, P or R";
+    if (body.empty()) return "message is empty";
+    if (body.size() > kMaxBody) return "message is longer than " + std::to_string(kMaxBody) + " bytes";
+    if (!o.link.empty() && o.link != "plain") return "link must be plain or left out";
+    // A station of the book whose call messages do not take gets no message,
+    // by whatever way the destination came here. A receipt or answer to a
+    // message received goes as before.
+    if (ops_ && !o.answers_heard)
+        if (auto e = ops_->message_blocked(to))
+            return "refused: " + compose::call_problem(e->name, e->call) + " " + compose::call_repair(e->name);
+    // link = controller: channel selection is the link controller's (D.4.2.8.2).
+    if (sis_link() && !o.channel.empty() && !o.require_controller_channel)
+        return "refused: the station controller chooses the channel";
+    // The one route function: the message's service, or the crossing refused.
+    const Route rt = route_for(o.service, to, o.channel, o.route_service);
+    if (!rt.ok) return rt.refusal;
+    if (const auto why = transport_refusal(o.transport); !why.empty()) return why;
+    const auto voice_rate = melpe_mode_rate(o.payload_mode);
+    if (!voice_rate.empty() && (o.transport != "non-arq" || o.link != "plain" ||
+                               melpe_clip_rate(body) != voice_rate))
+        return "a digital voice mode requires a matching MELPe clip sent without ARQ";
+    if (const auto why = payload_mode_refusal(rt.service, o.payload_mode); !why.empty()) return why;
+    // Check both the cipher lock and the optional format list before queuing.
+    std::shared_ptr<const Services> tables = std::atomic_load(&services_);
+    if (const Service* sv = tables ? tables->find(rt.service) : nullptr) {
+        if (o.enciphered && !sv->encryption)
+            return "refused: the " + shown_service(rt.service) + " service carries no enciphered traffic";
+        if (std::string why = compose::format_refusal(o.format, *sv); !why.empty())
+            return "refused: " + why;
+    }
+    // The source is the service's own address, never a station-wide one.
+    std::string why_no_address;
+    const std::string from = service_address(rt.service, &why_no_address);
+    if (from.empty()) return "refused: " + why_no_address;
+    if (route) *route = rt;
+    if (source) *source = from;
+    return {};
+}
+
 std::string Core::admit(const std::string& to, char prec, const std::string& body, std::string* error,
                         const SendOpts& o, const std::function<std::string()>& render) {
     auto fail = [&](const std::string& e) {
         if (error) *error = e;
         return std::string();
     };
-    if (!valid_station(to)) return fail("station must be 1-16 characters of A-Z, 0-9 or '-'");
-    if (to == cfg_.station) return fail("that is this station");
-    if (is_broadcast(cfg_.station)) return fail("this station can't be called ALL: ALL is the broadcast address");
-    if (!valid_prec(prec)) return fail("precedence must be Z, O, P or R");
-    if (body.empty()) return fail("message is empty");
-    if (body.size() > kMaxBody) return fail("message is longer than " + std::to_string(kMaxBody) + " bytes");
-    if (!o.link.empty() && o.link != "plain") return fail("link must be plain or left out");
-    // A station of the book whose call messages do not take gets no message,
-    // by whatever way the destination came here. A receipt or answer to a
-    // message received goes as before.
-    if (ops_ && !o.answers_heard)
-        if (auto e = ops_->message_blocked(to))
-            return fail("refused: " + compose::call_problem(e->name, e->call) + " " + compose::call_repair(e->name));
-    // link = controller: channel selection is the link controller's (D.4.2.8.2).
-    if (sis_link() && !o.channel.empty() && !o.require_controller_channel)
-        return fail("refused: the station controller chooses the channel");
-    // The one route function: the message's service, or the crossing refused.
-    Route rt = route_for(o.service, to, o.channel, o.route_service);
-    if (!rt.ok) return fail(rt.refusal);
-    if (const auto why = transport_refusal(o.transport); !why.empty()) return fail(why);
-    const auto voice_rate = melpe_mode_rate(o.payload_mode);
-    if (!voice_rate.empty() && (o.transport != "non-arq" || o.link != "plain" ||
-                               melpe_clip_rate(body) != voice_rate))
-        return fail("a digital voice mode requires a matching MELPe clip sent without ARQ");
-    if (const auto why = payload_mode_refusal(rt.service, o.payload_mode); !why.empty()) return fail(why);
-    // Check both the cipher lock and the optional format list before queuing.
-    std::shared_ptr<const Services> tables = std::atomic_load(&services_);
-    if (const Service* sv = tables ? tables->find(rt.service) : nullptr) {
-        if (o.enciphered && !sv->encryption)
-            return fail("refused: the " + shown_service(rt.service) + " service carries no enciphered traffic");
-        if (std::string why = compose::format_refusal(o.format, *sv); !why.empty())
-            return fail("refused: " + why);
-    }
+    Route rt;
+    std::string source;
+    if (const std::string why = send_refusal(to, prec, body, o, &rt, &source); !why.empty()) return fail(why);
     const bool held = o.held;
-    // The source is the service's own address, never a station-wide one.
-    std::string why_no_address;
-    const std::string source = service_address(rt.service, &why_no_address);
-    if (source.empty()) return fail("refused: " + why_no_address);
 
     Message m;
     m.world = rt.service;

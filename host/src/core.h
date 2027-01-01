@@ -172,6 +172,11 @@ public:
     std::string payload_mode_refusal(const std::string& service, const std::string& mode) const;
     std::string submit(const std::string& to, char prec, const std::string& body, std::string* error,
                        const SendOpts& o = SendOpts());
+    // Why submit refuses this send, or "". A caller that takes serial numbers
+    // asks first, so a refused message uses up none. *route and *source are set
+    // when nothing refuses.
+    std::string send_refusal(const std::string& to, char prec, const std::string& body, const SendOpts& o,
+                             Route* route = nullptr, std::string* source = nullptr);
 
     // The messages one request queues are stored together or not at all
     // (mARScom-network #30). While a Batch is open on a thread, submit gives

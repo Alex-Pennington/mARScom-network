@@ -407,6 +407,41 @@ int main() {
             CHECK(ok(call(a, {{"cmd", "book_remove"}, {"name", name}})));
     }
 
+    // What the queue refuses is refused before send_acp127 or send_acp126
+    // takes a serial number (mARScom-apps #74).
+    {
+        CHECK(ok(call(a, {{"cmd", "book_put"}, {"world", "mars"}, {"name", "TWO"}, {"call", "AB"}, {"ale", "AB"}})));
+        auto acp127 = [&](const char* to) {
+            return call(a, {{"cmd", "send_acp127"}, {"service", "mars"}, {"to_station", to}, {"channel", "QQQ"},
+                            {"routing", "UHAAAA"}, {"originator_ri", "UHCCCC"}, {"from", "NCS-A"}, {"to", "UHAAAA"},
+                            {"text", "SERIAL CHECK"}});
+        };
+        auto acp126 = [&](const char* to) {
+            return call(a, {{"cmd", "send_acp126"}, {"service", "mars"}, {"to_station", to}, {"channel", "QQQ"},
+                            {"calls", "STA-B"}, {"station", "NCS-A"}, {"text", "SERIAL CHECK"}});
+        };
+        // The number after `mark` in the message: the station's serial.
+        auto serial = [&](const JsonValue& v, const char* mark) {
+            const std::string m = str(v, "message");
+            const auto at = m.find(mark);
+            if (!ok(v) || at == std::string::npos) {
+                std::cerr << "  no serial: " << str(v, "error") << m << "\n";
+                return -100;
+            }
+            return std::atoi(m.c_str() + at + std::string(mark).size());
+        };
+        const int first127 = serial(acp127("STA-B"), "#");
+        const int first126 = serial(acp126("STA-B"), " NR ");
+        CHECK(first127 > 0 && first126 > 0);
+        CHECK(!ok(acp127("TWO")) && !ok(acp127("AB")) && !ok(acp126("TWO")));
+        a.set_services(test_services_without({"ACP127_PLAINDRESS", "ACP126_SIMPLE"}));
+        CHECK(!ok(acp127("STA-B")) && !ok(acp126("STA-B")));
+        a.set_services(test_services());
+        CHECK(serial(acp127("STA-B"), "#") == first127 + 1);
+        CHECK(serial(acp126("STA-B"), " NR ") == first126 + 1);
+        CHECK(ok(call(a, {{"cmd", "book_remove"}, {"name", "TWO"}})));
+    }
+
     fs::remove_all(dir);
     return check::report("test_ops");
 }
