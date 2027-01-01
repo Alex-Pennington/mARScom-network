@@ -2286,30 +2286,46 @@ GaleKey::Prepared GaleKey::prepare_sis(const KeyItem& it) {
     return p;
 }
 
-bool GaleKey::linked_arq(const std::string& service, const std::string& to) {
-    // The controller labels a linked node with its first address (to).
-    // A receipt may be addressed to any of the node's other addresses.
+namespace {
+// The controller labels a linked node with its first address (to).
+// A receipt may be addressed to any of the node's other addresses.
+bool link_reaches(const JsonValue& e, const std::string& to) {
     if (to.empty()) return false;
-    GaleKeyReply st = status();
-    const JsonValue* l = st.answered ? member(st.body, "linked") : nullptr;
-    if (!l || !l->is_array()) return false;
     auto upper = [](std::string x) {
         for (auto& ch : x) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
         return x;
     };
     const auto destination = upper(to);
+    if (upper(text_of(e, "to")) == destination) return true;
+    const auto* addresses = member(e, "addresses");
+    if (!addresses || !addresses->is_array()) return false;
+    for (const auto& address : addresses->arr)
+        if (address.type == JsonValue::Type::String && upper(address.s) == destination) return true;
+    return false;
+}
+}  // namespace
+
+bool GaleKey::linked_arq(const std::string& service, const std::string& to) {
+    if (to.empty()) return false;
+    GaleKeyReply st = status();
+    const JsonValue* l = st.answered ? member(st.body, "linked") : nullptr;
+    if (!l || !l->is_array()) return false;
     for (const auto& e : l->arr) {
         const JsonValue* a = member(e, "arq");
         const bool arq = a && a->type == JsonValue::Type::Bool && a->b;
-        if (!arq || text_of(e, "service") != service) continue;
-        if (upper(text_of(e, "to")) == destination) return true;
-        const auto* addresses = member(e, "addresses");
-        if (!addresses || !addresses->is_array()) continue;
-        for (const auto& address : addresses->arr) {
-            if (address.type == JsonValue::Type::String && upper(address.s) == destination) return true;
-        }
+        if (arq && text_of(e, "service") == service && link_reaches(e, to)) return true;
     }
     return false;
+}
+
+bool GaleKey::linked_elsewhere(const std::string& service, const std::string& to) {
+    GaleKeyReply st = status();
+    if (!st.answered) return true;
+    const JsonValue* l = member(st.body, "linked");
+    if (!l || !l->is_array()) return false;
+    return std::any_of(l->arr.begin(), l->arr.end(), [&](const JsonValue& e) {
+        return text_of(e, "service") == service && !link_reaches(e, to);
+    });
 }
 
 GaleKeyReply GaleKey::submit_sis(const KeyItem& it, const std::string& standing, const std::string& sha256,
@@ -2344,16 +2360,18 @@ GaleKeyReply GaleKey::submit_sis(const KeyItem& it, const std::string& standing,
     }
     s.arq = it.transport == "arq" || (it.transport.empty() && linked_arq(it.service, it.to));
     if (s.arq) s.arq_peer = it.to;
+    s.to = it.to;
     std::string why;
     const auto metadata = [this, &s, &standing, &it, period](uint8_t sap, std::string* error) {
         JsonWriter w;
         w.begin_object().field("cmd", "sis_payload_mode").field("service", s.service)
             .field("sap", static_cast<int>(sap)).field("sha256", s.sha256)
-            .field("payload_mode", s.payload_mode).field("arq_peer", s.arq_peer);
+            .field("payload_mode", s.payload_mode).field("arq_peer", s.arq_peer)
+            .field("recipient", s.to);
         if (s.automatic) w.field("standing", standing);
         if (!it.required_channel.empty()) w.field("required_channel", it.required_channel);
         w.end_object();
-        const auto reply = ask_within(w.str(), 2000);
+        auto reply = ask_within(w.str(), 2000);
         // EMCON ordered while the controller was asked: the frame is not written.
         if (period && emcon_since(*period)) {
             if (error) *error = kEmconSince;
@@ -2363,6 +2381,26 @@ GaleKeyReply GaleKey::submit_sis(const KeyItem& it, const std::string& standing,
             text_of(reply.body, "required_channel") != it.required_channel) {
             if (error) *error = "the station controller did not accept the required net channel";
             return false;
+        }
+        // A controller that does not repeat the recipient is an older one. It gives
+        // an operator's message to the linked station, whoever it is for.
+        if (!s.automatic && !s.arq && (s.to.empty() || text_of(reply.body, "recipient") != s.to)) {
+            // With no payload modes in the table it takes no metadata, and needs none.
+            if (!reply.ok && s.payload_mode.empty() && it.required_channel.empty() &&
+                reply.reason == "payload mode is not configured for this service")
+                reply.ok = true;
+            const bool elsewhere = reply.ok && linked_elsewhere(s.service, s.to);
+            // EMCON ordered during that status read: the frame is not written.
+            if (period && emcon_since(*period)) {
+                if (error) *error = kEmconSince;
+                return false;
+            }
+            if (elsewhere) {
+                if (error)
+                    *error = "a link to another station is up, and this station controller does not check who the "
+                             "message is for. End that link, then send the message again";
+                return false;
+            }
         }
         if (!reply.ok && error)
             *error = reply.reason.empty() ? "the controller did not accept payload mode metadata" : reply.reason;
@@ -2401,6 +2439,11 @@ void GaleKey::on_sis(const std::string& burst, const std::string& msg_id, const 
             if (text_of(e, "sha256") == sha256) {
                 channel = no_frequency(text_of(e, "channel"));
                 if (!success && !text_of(e, "why").empty()) said = no_frequency(text_of(e, "why"));
+                // The controller sent it on the 5066 link by itself: the far station confirmed it.
+                if (const JsonValue* arq = member(e, "arq");
+                    outcome == SisOutcome::keyed && arq && arq->type == JsonValue::Type::Bool && arq->b &&
+                    text_of(e, "result") == "delivered")
+                    outcome = SisOutcome::delivered;
                 break;
             }
     SisResult f;

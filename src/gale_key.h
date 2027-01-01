@@ -729,6 +729,10 @@ private:
                             const uint64_t* period);
     // True while the controller's status.linked says ARQ for service's link to `to`.
     bool linked_arq(const std::string& service, const std::string& to);
+    // True when service has a link to a station that is not `to`, or the
+    // controller does not say. Asked only of a controller that did not repeat
+    // the recipient: it would send the message to the linked station.
+    bool linked_elsewhere(const std::string& service, const std::string& to);
     // late: the answer of a request that had ended unanswered. It settles that
     // frame, waiting on status or already settled, and no other.
     void on_sis(const std::string& burst, const std::string& msg_id, const std::string& sha256, SisOutcome outcome,
