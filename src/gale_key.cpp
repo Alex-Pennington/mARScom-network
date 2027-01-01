@@ -217,6 +217,13 @@ bool controller_busy(const GaleKeyReply& r) {
     return r.answered && !r.ok && r.reason.rfind("busy:", 0) == 0;
 }
 
+// The controller is up and gale-key is not yet (a start of the computer): no
+// grant is known to be off, so a revoke answered so is asked again.
+bool keyer_not_up(const GaleKeyReply& r) {
+    return r.answered && !r.ok && (r.reason.rfind("gale-key did not answer (FileNotFoundError", 0) == 0 ||
+                                   r.reason.rfind("gale-key did not answer (ConnectionRefusedError", 0) == 0);
+}
+
 std::string without_iso_times(const std::string& s) {
     static const std::regex iso(
         R"((^|[^0-9A-Za-z.])\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?(?![0-9A-Za-z]|\.\d))");
@@ -1239,11 +1246,11 @@ void GaleKey::revoked(const std::string& mode, const std::string& why, const Gal
 GaleKeyReply GaleKey::grant(const Held& h) {
     const auto t0 = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> ol(order_mu_);
-    bool behind = false;
+    bool behind = false, not_up = false;
     {
         std::lock_guard<std::mutex> g(mu_);
         for (auto& b : busy_)
-            if (b.cmd == "revoke" && (b.mode == "all" || b.mode == h.mode)) behind = true;
+            if (b.cmd == "revoke" && (b.mode == "all" || b.mode == h.mode)) behind = true, not_up = b.not_up;
     }
     Busy b;
     b.cmd = "grant";
@@ -1254,7 +1261,8 @@ GaleKeyReply GaleKey::grant(const Held& h) {
         ol.unlock();
         GaleKeyReply r;
         r.reached = r.answered = true;
-        r.reason = "busy: keyed: a revoke of " + h.mode + " is still being asked";
+        r.reason = std::string(not_up ? "busy: the keying service is not up yet" : "busy: keyed") + ": a revoke of " +
+                   h.mode + " is still being asked";
         return busy_wait(std::move(b), t0, r);
     }
     // Over the request and over the revoke of a grant EMCON overtook.
@@ -1312,11 +1320,13 @@ GaleKeyReply GaleKey::revoke(const std::string& mode, const std::string& why) {
     ol.unlock();
     for (auto& m : dropped)
         note("", "standing " + m + ": the grant still being asked is dropped (" + why + "): it never lands");
-    if (!controller_busy(r)) {
+    const bool not_up = keyer_not_up(r);
+    if (!controller_busy(r) && !not_up) {
         revoked(mode, why, r, 0);
         return r;
     }
     Busy b;
+    b.not_up = not_up;
     b.cmd = "revoke";
     b.mode = mode;
     b.why = why;
@@ -1330,6 +1340,7 @@ GaleKeyReply GaleKey::busy_wait(Busy b, std::chrono::steady_clock::time_point t0
                                               : "standing " + b.mode + " OFF (" + b.why + ") here, not revoked yet";
     const std::string until =
         b.cmd == "grant" ? "until it grants it or the y's token runs out" : "until it revokes it, with no end";
+    const bool not_up = b.cmd == "revoke" && b.not_up;
     unsigned long long id = 0;
     {
         std::unique_lock<std::mutex> lk(mu_);
@@ -1344,8 +1355,11 @@ GaleKeyReply GaleKey::busy_wait(Busy b, std::chrono::steady_clock::time_point t0
         r.reason = no_frequency(last.reason) + ": not asked again (the core is stopping)";
         return r;
     }
-    note("", what + ": the controller answered " + no_frequency(last.reason) + "; asked again every " +
-                 std::to_string(kBusyRetryMs) + " ms " + until);
+    if (not_up)
+        note("", "standing permissions are off here; the keying service is not up yet. The core asks it again");
+    else
+        note("", what + ": the controller answered " + no_frequency(last.reason) + "; asked again every " +
+                     std::to_string(kBusyRetryMs) + " ms " + until);
     busy_cv_.notify_all();
     std::unique_lock<std::mutex> lk(mu_);
     const auto deadline = t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -1445,7 +1459,7 @@ void GaleKey::busy_pass() {
             continue;
         }
         GaleKeyReply r = ask(revoke_request(b.mode));
-        if (controller_busy(r)) {
+        if (controller_busy(r) || keyer_not_up(r)) {
             bool show = false;
             int n = 0;
             {
@@ -1466,7 +1480,7 @@ void GaleKey::busy_pass() {
         }
         if (!settle(r)) continue;
         ol.unlock();
-        revoked(b.mode, b.why, r, b.busy);
+        revoked(b.mode, b.why, r, b.not_up ? 0 : b.busy);
         busy_cv_.notify_all();
     }
 }

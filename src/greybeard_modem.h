@@ -111,6 +111,7 @@ public:
     bool ready() const override { return running_ && (cfg_.frames_only || !cfg_.mode.empty()); }
     bool busy() const override { return sending_; }
     bool send(const std::string& bytes) override;
+    bool keys_later() const override { return cfg_.frames_only || cfg_.await_key; }
     bool gives_again() const override { return true; }
     std::vector<std::string> problems() const override;
     std::string describe() const override;

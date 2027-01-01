@@ -785,6 +785,7 @@ private:
         double since = 0;     // clock_() at the first busy answer
         int busy = 0;
         bool shown = false;   // a revoke told overdue
+        bool not_up = false;  // a revoke: gale-key was not up yet
         bool waiter = false;  // the request that queued it still waits for its answer
     };
     std::deque<Busy> busy_;
