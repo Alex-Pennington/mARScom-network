@@ -110,11 +110,12 @@ bool Core::key_item(const std::string& msg_id, const std::string& burst, KeyItem
     return true;
 }
 
-bool Core::claim_key(const KeyItem& it, std::string* error) {
-    // A key order is answered at once, and keys only what is committed.
+bool Core::claim_key(const KeyItem& it, std::string* error, const std::function<bool(std::string*)>& take) {
+    // One try, and it keys only what is committed: a y that finds the store
+    // busy waits and tries again (key_confirm), with mu_ let go.
     StoreTurn g(*this, Turn::once);
     if (!g) {
-        if (error) *error = "not keyed: the message store is busy";
+        if (error) *error = kKeyStoreBusy;
         return false;
     }
     auto r = store_.key_row(it.msg_id);
@@ -133,6 +134,10 @@ bool Core::claim_key(const KeyItem& it, std::string* error) {
         return false;
     }
     if (!key_checks(*r, error, sis ? &it.channel : nullptr)) return false;
+    if (before_take_) before_take_();
+    // The y is taken inside the turn: an EMCON, n or newer question that came
+    // after the caller's last look claims nothing.
+    if (take && !take(error)) return false;
     if (!store_.claim_key(it.msg_id, it.burst)) {
         if (error) *error = "the controller already has " + it.burst;
         return false;

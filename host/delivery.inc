@@ -11,6 +11,10 @@ bool Core::handed_down(const Message& m, std::string* error) {
 }
 
 bool Core::cancel(const std::string& id, std::string* error, const std::string& by) {
+    // Before the wait for the store: a y that waits for the same store must not
+    // get it first and key what this answers "ok" to.
+    std::optional<GaleKey::NoKey> no_key;
+    if (gk_) no_key.emplace(*gk_, id);
     StoreTurn g(*this, Turn::operate);
     auto m = store_.get(id);
     if (!m || m->direction != "out") return refuse(error, "no message " + id + " of ours");
@@ -33,6 +37,8 @@ bool Core::cancel(const std::string& id, std::string* error, const std::string& 
 }
 
 bool Core::hold(const std::string& id, std::string* error) {
+    std::optional<GaleKey::NoKey> no_key;  // as in cancel
+    if (gk_) no_key.emplace(*gk_, id);
     StoreTurn g(*this, Turn::operate);
     auto m = store_.get(id);
     if (!m || m->direction != "out") return refuse(error, "no message " + id + " of ours");
