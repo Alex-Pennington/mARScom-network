@@ -1987,7 +1987,8 @@ int main() {
         CHECK(!radio_checkin(net_id));
         f.set_delivered(4, "BOOT-1", 1);
         CHECK(settled(dec_id(a)));
-        CHECK(radio_checkin(net_id));
+        // The core writes the reception first and checks the station in after it.
+        CHECK(wait_for([&] { return radio_checkin(net_id); }, 6000));
         CHECK(!radio_checkin(other_id));
         JsonValue ra = rec(dec_id(a));
         CHECK(str(ra, "report") == "controller" && !ra.get("why"));
