@@ -148,6 +148,7 @@ bool Core::claim_key(const KeyItem& it, std::string* error, const std::function<
         if (error) *error = std::string("not keyed: ") + e.what();
         return false;
     }
+    handed_at_[it.msg_id] = std::chrono::steady_clock::now();
     return true;
 }
 
@@ -329,7 +330,9 @@ void Core::key_automatic() {
                 // Still that mode's: an operator's requeue or release made it his own.
                 if (!row || row->burst != it.burst || row->mode != mode || !key_checks(*row, &why)) return false;
                 if (!store_.claim_key(it.msg_id, it.burst)) return false;
-                return guarded("claim", [&] { g.commit(); });  // committed, then keyed
+                if (!guarded("claim", [&] { g.commit(); })) return false;  // committed, then keyed
+                handed_at_[it.msg_id] = std::chrono::steady_clock::now();
+                return true;
             },
             [this](const KeyItem& it, const GaleKeyReply& rep) {
                 if (rep.reached && (!rep.answered || rep.accepted)) return;  // its result file decides
@@ -363,6 +366,24 @@ void Core::no_grant_for(const std::string& service, const std::string& why) {
                     " any more; the operator's y turns it on again");
 }
 
+namespace {
+// The words in front of the controller's reason for a frame that did not go out
+// whole. "not keyed" is said only where nothing went on the air. Neither the SIS
+// answer nor BURST.key.json has a field for a cut, so the start of the reason
+// tells it: gale-key writes "cut: <cause>" ("keyed, then cut short: " before it
+// in BURST.key.json), a radio head "cut on the air: <cause>". A part of such a
+// frame, or all of it, went out.
+std::string unsent_words(const std::string& why, bool undelivered) {
+    const auto has = [&](const char* s) { return why.find(s) != std::string::npos; };
+    const auto starts = [&](const char* s) { return why.rfind(s, 0) == 0; };
+    if (starts("cut on the air: ") || starts("cut: ") || starts("keyed, then cut short: ")) return "stopped on the air";
+    // No proof either way: a radio head says so, and gale-key after a restart mid-key.
+    if (has("may have gone out") || has("may have partly transmitted")) return "may have gone out";
+    if (starts("keyed, then: ")) return "keyed with a fault";
+    return undelivered ? "ARQ delivery failed" : "not keyed";
+}
+}  // namespace
+
 void Core::handle_key_result(const std::string& burst, bool keyed, const std::string& why, const std::string& by,
                              bool delivered, bool undelivered) {
     StoreTurn g(*this, Turn::traffic);
@@ -382,7 +403,7 @@ void Core::handle_key_result(const std::string& burst, bool keyed, const std::st
     // From the station controller a keyed result's why names the channel it keyed on.
     const bool sis = by != "gale-key";
     const std::string kd = "keyed by " + by + (sis && keyed && !why.empty() ? " on " + why : std::string());
-    const std::string failure = undelivered ? "ARQ delivery failed" : "not keyed";
+    const std::string failure = unsent_words(why, undelivered);
     const std::string said = keyed ? kd : failure + " by " + by + ": " + (why.empty() ? "no reason given" : why);
     // Count reported keys for usage statistics regardless of message state.
     if (keyed) {
@@ -405,6 +426,14 @@ void Core::handle_key_result(const std::string& burst, bool keyed, const std::st
         return;
     }
     y_undo_.erase(m->id);  // its result is in: no y of it is answered n now
+    // Cancelled while the controller had it (no result came in time), and it
+    // keyed after all: it was transmitted, and the state says so. Nothing more
+    // is sent: no acknowledgement is waited for.
+    if (keyed && m->state == "cancelled") {
+        store_.mark_sent(m->id, 0, delivered);
+        log(m->id, burst + " " + kd + ": it was transmitted before the cancel could apply, so it is shown as sent");
+        return;
+    }
     // A message failed as "result unknown" is still this burst's, and its
     // result was never known: an answer that comes late for it decides it.
     const bool unknown = m->state == "failed" && m->last_error == kSisResultUnknown;
@@ -458,7 +487,8 @@ void Core::handle_key_unknown(const std::string& burst, const std::string& why) 
         log("", burst + ": " + said + " (an ack, an orderwire or traffic no longer held)");
         return;
     }
-    if (m->state != "written") {
+    // Cancelled while the controller had it: "cancelled" would say it was not sent.
+    if (m->state != "written" && m->state != "cancelled") {
         log(m->id, burst + ": " + said + " (it is " + m->state + " now, so nothing changes)");
         return;
     }

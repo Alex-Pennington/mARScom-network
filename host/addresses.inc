@@ -198,6 +198,8 @@ Resolved Ops::resolve(const std::string& name_or_list) {
         auto e = book_find(n);
         if (!e) {
             if (std::find(r.unknown.begin(), r.unknown.end(), n) == r.unknown.end()) r.unknown.push_back(n);
+            // Inside a collective it goes as written; ALL is the broadcast.
+            if (!path.empty() && n != "ALL" && !compose::own_call(n)) r.unusable.emplace_back(n, path.back());
             return;
         }
         if (e->kind == "station") {

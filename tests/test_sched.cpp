@@ -277,6 +277,12 @@ static void test_api(const fs::path& dir) {
         auto n = opsa->net_get(net);
         return n && n->missing() == std::vector<std::string>{"STA-C", "STA-Z"};
     }));
+    // A call-up that the queue refuses takes no serial number (mARScom-apps
+    // #74): the next one is still NR 002.
+    a.set_services(test_services_without({"ACP126_PLAINDRESS", "ACP126_SIMPLE"}));
+    r = call(a, {{"cmd", "net_callup"}, {"service", "mars"}});
+    CHECK(!ok(r));
+    a.set_services(test_services());
     r = call(a, {{"cmd", "net_callup"}, {"service", "mars"}, {"text", "Traffic list follows"}});
     CHECK(ok(r) && strs(r, "called") == (std::vector<std::string>{"STA-C", "STA-Z"}));
     CHECK(str(r, "message").find("STA-C STA-Z DE NCS-A NR 002") != std::string::npos);
