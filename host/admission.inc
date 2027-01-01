@@ -150,6 +150,12 @@ std::string Core::admit(const std::string& to, char prec, const std::string& bod
     if (body.empty()) return fail("message is empty");
     if (body.size() > kMaxBody) return fail("message is longer than " + std::to_string(kMaxBody) + " bytes");
     if (!o.link.empty() && o.link != "plain") return fail("link must be plain or left out");
+    // A station of the book whose call messages do not take gets no message,
+    // by whatever way the destination came here. A receipt or answer to a
+    // message received goes as before.
+    if (ops_ && !o.answers_heard)
+        if (auto e = ops_->message_blocked(to))
+            return fail("refused: " + compose::call_problem(e->name, e->call) + " " + compose::call_repair(e->name));
     // link = controller: channel selection is the link controller's (D.4.2.8.2).
     if (sis_link() && !o.channel.empty() && !o.require_controller_channel)
         return fail("refused: the station controller chooses the channel");

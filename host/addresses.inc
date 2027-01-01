@@ -88,6 +88,19 @@ std::optional<BookEntry> Ops::book_find(const std::string& any) {
     return row_entry(s);
 }
 
+std::optional<BookEntry> Ops::message_blocked(const std::string& to) {
+    const std::string k = book_key(to);
+    if (k.empty() || k == "ALL") return std::nullopt;  // the broadcast, not a station
+    std::lock_guard<std::recursive_mutex> g(mu_);
+    Stmt s(db_, "SELECT name, kind, call, ri, ale, members, note, source, world FROM book"
+                " WHERE kind = 'station' AND call = ?1 ORDER BY name LIMIT 1");
+    s.bind(1, k);
+    if (s.step()) return compose::own_call(k) ? std::nullopt : std::optional<BookEntry>(row_entry(s));
+    auto e = book_get(k);
+    if (e && e->kind == "station" && !compose::own_call(e->call)) return e;
+    return std::nullopt;
+}
+
 std::string Ops::unique_station_call(const std::string& address) {
     const auto key = book_key(address);
     if (key.empty()) return address;

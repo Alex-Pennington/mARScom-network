@@ -168,6 +168,65 @@ int main() {
         CHECK(ok(call(a, {{"cmd", "book_remove"}, {"name", "AB"}})));
     }
 
+    // No message goes to such an entry, by whatever way it is named, and the
+    // refusal names it. Nothing is queued.
+    {
+        for (const auto& [name, short_call] :
+             {std::pair<const char*, const char*>{"TWO", "AB"}, {"DIGITS", "12345"}})
+            CHECK(ok(call(a, {{"cmd", "book_put"}, {"world", "mars"}, {"name", name}, {"call", short_call},
+                              {"ale", short_call}})));
+        CHECK(ok(call(a, {{"cmd", "book_put"}, {"world", "mars"}, {"name", "SHORTGRP"}, {"kind", "collective"},
+                          {"members", "STA-B;TWO"}})));
+        auto queued = [&] { return call(a, {{"cmd", "list"}}).get("messages")->arr.size(); };
+        const size_t before = queued();
+        auto refused = [&](const JsonValue& v, const char* name, const char* short_call) {
+            std::string all = str(v, "error");
+            if (const JsonValue* i = v.get("issues"))
+                for (const auto& x : i->arr) all += " " + str(x, "text") + " " + str(x, "fix");
+            const std::string want = std::string(name) + " has the call " + short_call + ", which messages do not take.";
+            const bool good = !ok(v) && all.find(want) != std::string::npos &&
+                              all.find(std::string("In BOOK, give ") + name + " a call of 3 to 12") != std::string::npos &&
+                              queued() == before;
+            if (!good) std::cerr << "  not refused for " << name << ": " << all << "\n";
+            return good;
+        };
+        auto send = [&](const char* to) {
+            return call(a, {{"cmd", "send"}, {"service", "mars"}, {"to", to}, {"body", "X\n"}});
+        };
+        CHECK(refused(send("TWO"), "TWO", "AB"));
+        CHECK(refused(send("AB"), "TWO", "AB"));
+        CHECK(refused(send("12345"), "DIGITS", "12345"));
+        CHECK(refused(send("SHORTGRP"), "TWO", "AB"));  // no copy to STA-B either
+        auto compose = [&](const char* to) {
+            return call(a, {{"cmd", "compose_send"}, {"service", "mars"}, {"template", "FREE_FORM"},
+                            {"procedure", "ACP127_PLAINDRESS"}, {"prec", "R"}, {"routing", to},
+                            {"originator", "NCS-A"}, {"from", "NCS-A"}, {"to", "UHAAAA/NET"}, {"class", "UNCLAS"},
+                            {"text", "SHORT CALL"}});
+        };
+        CHECK(refused(compose("TWO"), "TWO", "AB"));
+        CHECK(refused(compose("AB"), "TWO", "AB"));
+        CHECK(refused(compose("DIGITS"), "DIGITS", "12345"));
+        CHECK(refused(compose("12345"), "DIGITS", "12345"));
+        CHECK(refused(compose("SHORTGRP"), "TWO", "AB"));
+        // The check before the send says the same, so no serial number is taken.
+        const JsonValue checked = call(a, {{"cmd", "compose_check"}, {"service", "mars"}, {"template", "FREE_FORM"},
+                                           {"procedure", "ACP127_PLAINDRESS"}, {"prec", "R"}, {"routing", "TWO"},
+                                           {"originator", "NCS-A"}, {"from", "NCS-A"}, {"to", "UHAAAA/NET"},
+                                           {"class", "UNCLAS"}, {"text", "SHORT CALL"}});
+        const JsonValue* ready = checked.get("ready");
+        CHECK(ready && !ready->b && checked.get("issues") &&
+              str(first(checked, "issues"), "text").size() > 0);
+        bool said = false;
+        for (const auto& x : checked.get("issues")->arr)
+            said = said || str(x, "text") == "TWO has the call AB, which messages do not take.";
+        CHECK(said);
+        std::string why;
+        CHECK(a.submit("AB", 'R', "X\n", &why, SendOpts::in("mars")).empty() && why.find("TWO has the call AB") != std::string::npos);
+        CHECK(queued() == before);
+        for (const char* name : {"SHORTGRP", "TWO", "DIGITS"})
+            CHECK(ok(call(a, {{"cmd", "book_remove"}, {"name", name}})));
+    }
+
     // Operator on duty, then the exercise net opens on the collective.
     CHECK(ok(call(a, {{"cmd", "duty_on"}, {"operator", "op1"}})));
     CHECK(!ok(call(a, {{"cmd", "duty_on"}, {"operator", "op2"}})));
