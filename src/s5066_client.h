@@ -254,6 +254,7 @@ private:
     struct Pending {
         SisSend send;
         std::chrono::steady_clock::time_point deadline;
+        uint32_t ttl = 0;  // the TTL that this request carried
     };
     struct Conn {
         std::string service;

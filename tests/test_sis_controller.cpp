@@ -525,7 +525,7 @@ struct Station {
     std::atomic<double> now{1000.0};
 
     Station(const fs::path& d, const fs::path& sock_dir, const std::function<void(SisLinkConfig&)>& tweak = {},
-            int ack_timeout_s = 600, bool released = true)
+            int ack_timeout_s = 600, bool released = true, int tx_gap_s = 0)
         : dir(d) {
         fs::create_directories(dir);
         gc.frames_only = true;
@@ -536,6 +536,7 @@ struct Station {
         gc.poll_ms = 50;
         CoreConfig cc{"AAA", (dir / "AAA.db").string(), 3, 1, true};
         cc.ack_timeout_s = ack_timeout_s;
+        cc.tx_gap_s = tx_gap_s;
         // This station's amateur address, from its own identity file (made up).
         std::ofstream(dir / "amateur-own.txt") << "QQ0QQ\n";
         cc.own_address_files["amateur"] = (dir / "amateur-own.txt").string();
@@ -929,12 +930,15 @@ static void capture_admission(const fs::path& base) {
     f.stop();
 
     // ---- the ACK handed to the controller gets only its remaining time as TTL ----
-    {
+    // `late`: seconds of the station clock between the reception and the hand-over.
+    // For it the transmit gap (5 real seconds) holds the ACK in the queue.
+    for (const int late : {0, 61}) {
         FakeController g;
         g.dir = base;
         g.start({"mars", "amateur"});
         {
-            Station s(base / "ttl", base, [](SisLinkConfig& c) { c.ttl_seconds = 600; }, 120);
+            Station s(base / ("ttl-" + std::to_string(late)), base,
+                      [](SisLinkConfig& c) { c.ttl_seconds = 600; }, 120, true, late == 0 ? 0 : 5);
             bound(s);
             machine(s, "machine");
             live(g, s, frame("TTL-1", "HOW LONG"));
@@ -945,12 +949,43 @@ static void capture_admission(const fs::path& base) {
                 }
                 return std::nullopt;
             };
+            if (late != 0) {
+                CHECK(!find());  // still in the queue
+                s.now = s.now + late;
+            }
             // wait_for waits at least kSlowMs; this fails after 60 s.
             const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
             while (!find() && std::chrono::steady_clock::now() < end)
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            // The clock stands still after the reception: all 120 s are left.
-            CHECK(find() && *find() == 120);
+            // All 120 s are left, or 120 - 61 = 59 s, which goes as 58 (2 s units,
+            // never longer than the rest).
+            CHECK(find() && *find() == (late == 0 ? 120u : 58u));
+        }
+        g.stop();
+    }
+
+    // ---- no answer for that ACK: the words give the wait of this send, not the link's TTL ----
+    {
+        FakeController g;
+        g.dir = base;
+        g.start({"mars", "amateur"});
+        {
+            std::lock_guard<std::mutex> lk(g.mu);
+            g.mode = "hold";
+        }
+        {
+            // TTL 4 s (the ACK's own) and 1 s grace; the link's TTL is 600 s.
+            Station s(base / "ttl-wait", base, [](SisLinkConfig& c) { c.ttl_seconds = 600; }, 4);
+            bound(s);
+            machine(s, "machine");
+            live(g, s, frame("TTL-2", "NO ANSWER"));
+            const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            const auto said = [&] {
+                return s.events_text().find("no answer from the station controller within 5 s") != std::string::npos;
+            };
+            while (!said() && std::chrono::steady_clock::now() < end)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            CHECK(said());
         }
         g.stop();
     }

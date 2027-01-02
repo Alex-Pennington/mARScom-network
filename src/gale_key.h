@@ -232,7 +232,10 @@ struct KeyItem {
     std::string transport{};
     std::string required_channel{};
     uint64_t machine_epoch = 0;  // nonzero only for an automatic transport receipt
-    double expires_at = 0;       // GaleKey::now(): an automatic ACK is not sent later (0: no limit)
+    // GaleKey::now(): an automatic ACK is not handed over later (0: no limit). Over SIS
+    // the time left is its TTL. The plain socket key request and a 5066 node link get no
+    // TTL: after the hand-over nothing looks at the age.
+    double expires_at = 0;
 };
 
 class SisControllerLink;

@@ -522,6 +522,7 @@ bool SisControllerLink::submit(const SisSend& s, std::string* why, const ModeMet
     }
     Pending p;
     p.send = s;
+    p.ttl = ttl;
     // A TTL of 0 is no limit of its own (A.2.1.6 (8)): the answer is waited for
     // until it comes or the connection drops.
     p.deadline = ttl == 0
@@ -701,7 +702,7 @@ void SisControllerLink::run() {
                 while (!c.pending.empty() && now >= c.pending.front().deadline) {
                     done.push_back(Done{c.pending.front().send, End::unanswered, 0,
                                         "no answer from the station controller within " +
-                                            std::to_string(cfg_.ttl_seconds + cfg_.answer_grace_s) + " s"});
+                                            std::to_string(c.pending.front().ttl + cfg_.answer_grace_s) + " s"});
                     // Its answer may still come: kept, so it is not taken for another's.
                     Pending l = std::move(c.pending.front());
                     c.pending.pop_front();
