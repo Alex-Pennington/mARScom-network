@@ -295,7 +295,7 @@ void Engine::process(const std::string& id, std::set<std::string>& passive) {
                 }
         }
         acp201::Chat c;
-        if (h.state == "received" && acp201::parse(first, c, nullptr) && to_our_cm(first_word_of(c.to)) &&
+        if (h.state == "received" && acp201::parse(first, c, nullptr, true) && to_our_cm(first_word_of(c.to)) &&
             c.kind != acp201::Kind::Receipt) {
             if (!claim()) return;
             if (!s.machine_mode) {

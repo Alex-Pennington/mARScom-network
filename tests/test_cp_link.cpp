@@ -135,7 +135,7 @@ static void chat_forms() {
     CHECK(line.compare(0, 5 + c.cp_id.size() + 1, "chat|" + c.cp_id + "|") == 0);
     CHECK(line.find(" // \r\n\r\nNET OPENS AT 0200Z\r\n\r\n // K 24-0155Z") != std::string::npos);
     acp201::Chat back;
-    CHECK(acp201::parse(line, back, &err) && back.cp_id == c.cp_id && back.text == c.text && back.to == "STA-B" &&
+    CHECK(acp201::parse(line, back, &err, true) && back.cp_id == c.cp_id && back.text == c.text && back.to == "STA-B" &&
           back.from == "NCS-A" && back.day == 24 && back.hour == 1 && back.minute == 55 && !back.over);
     CHECK(acp201::looks_like_chat(line));
     // Instructions and AR.
@@ -143,12 +143,12 @@ static void chat_forms() {
     c.over = true;
     line = acp201::build(c, &err);
     CHECK(line.find(" // QSL WHEN READY AR 24-0155Z") != std::string::npos);
-    CHECK(acp201::parse(line, back, &err) && back.over && back.instructions == "QSL WHEN READY");
+    CHECK(acp201::parse(line, back, &err, true) && back.over && back.instructions == "QSL WHEN READY");
     // The older MARS line still reads.
-    CHECK(acp201::parse("STA-B DE NCS-A // QRU U,A // 2001Z K", back, &err) && back.cp_id.empty() &&
+    CHECK(acp201::parse("STA-B DE NCS-A // QRU U,A // 2001Z K", back, &err, true) && back.cp_id.empty() &&
           back.kind == acp201::Kind::QruUA && back.day == -1);
     // A bad ending is refused.
-    CHECK(!acp201::parse("chat|NCS-A24015500123|STA-B DE NCS-A // HI // K 24-015Z", back, &err));
+    CHECK(!acp201::parse("chat|NCS-A24015500123|STA-B DE NCS-A // HI // K 24-015Z", back, &err, true));
     // Answers.
     acp201::CpReply r;
     CHECK(acp201::parse_cp_reply("ack|NCS-A24015500123", r) && r.kind == acp201::CpReply::Kind::Ack &&

@@ -241,7 +241,7 @@ void Core::tick() {
     bool line = false;
     if (plain && !f.body.empty() && f.body.back() != '\n' && f.body.compare(0, 5, "chat|") != 0) {
         acp201::Chat lc;
-        line = acp201::parse(f.body, lc, nullptr);
+        line = acp201::parse(f.body, lc, nullptr, true);
     }
     const std::string bytes = plain ? (line ? f.body + "\r\n" : f.body) : encode(f);
     if (sis_link()) {

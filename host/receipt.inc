@@ -1,6 +1,6 @@
 void Core::receipt_in(const std::string& rid, const std::string& text) {
     acp201::Chat c;
-    if (!acp201::parse(text, c, nullptr) || c.kind != acp201::Kind::Receipt) return;
+    if (!acp201::parse(text, c, nullptr, true) || c.kind != acp201::Kind::Receipt) return;
     const std::string from = up_call(first_word(c.from));
     if (auto done = store_.receipt_for(rid)) {
         log(rid, "the receipt from " + from + " heard again: it is " + done->out_id + "'s already");
