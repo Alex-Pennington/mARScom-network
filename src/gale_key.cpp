@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cstdio>
+#include <atomic>
 #include <ctime>
 #include <chrono>
 #include <cmath>
@@ -107,6 +109,10 @@ GaleKeySocket::GaleKeySocket(std::string path, int timeout_ms) : path_(std::move
 
 GaleKeyReply GaleKeySocket::call(const std::string& request) { return call_within(request, timeout_ms_); }
 
+namespace {
+std::atomic<bool> unanswered_said{false};
+}  // namespace
+
 GaleKeyReply GaleKeySocket::call_within(const std::string& request, int timeout_ms) {
     sockaddr_un addr{};
     if (path_.empty() || path_.size() >= sizeof(addr.sun_path)) return not_reached("no usable controller socket path");
@@ -118,12 +124,17 @@ GaleKeyReply GaleKeySocket::call_within(const std::string& request, int timeout_
     addr.sun_family = AF_UNIX;
     std::memcpy(addr.sun_path, path_.c_str(), path_.size());
     if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) {
-        std::string why = errno == ENOENT || errno == ECONNREFUSED
-                              ? "the station controller isn't running (nothing answers on " + path_ + ")"
-                              : "the controller's socket: " + std::string(std::strerror(errno));
+        const bool gone = errno == ENOENT || errno == ECONNREFUSED;
+        std::string why = gone ? std::string("the station controller isn't running")
+                               : "the controller's socket: " + std::string(std::strerror(errno));
+        // The path is for the journal only, once until it answers again: an
+        // operator reads this reason in the core log.
+        if (gone && !unanswered_said.exchange(true))
+            std::fprintf(stderr, "station controller: nothing answers on %s\n", path_.c_str());
         ::close(fd);
         return not_reached(why);
     }
+    unanswered_said = false;
     const std::string line = request + "\n";
     // The controller acts only on a whole line: a request cut short is never acted on.
     if (::send(fd, line.data(), line.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(line.size())) {
@@ -1861,9 +1872,15 @@ GaleKeyReply GaleKey::status() {
 
 // ------------------------------------------------------------------ link = controller
 
+void GaleKey::set_shown(std::function<std::string(const std::string&)> f) {
+    shown_ = std::move(f);
+    if (sis_) sis_->set_shown(shown_);
+}
+
 void GaleKey::set_sis(std::shared_ptr<SisControllerLink> sis) {
     sis_ = std::move(sis);
     if (!sis_) return;
+    sis_->set_shown(shown_);
     {
         std::lock_guard<std::mutex> g(mu_);
         settle_wait_s_ = sis_->config().settle_wait_s;

@@ -2735,6 +2735,32 @@ int main() {
         std::string rep = call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", id}});
         CHECK(!ok(rep) && has(str(parsed(rep), "error"), "not prepared"));
         CHECK(s.state(id) == "written");
+        // The operator reads plain words and no path (mARScom-web#67).
+        const std::string said = "no station controller answers for the amateur service: ";
+        // A limit of their own: wait_for gives an hour, and a text that never comes
+        // must fail the run soon, with its words.
+        auto said_soon = [&](const std::string& text) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            while (!has(s.events_text(), text) && std::chrono::steady_clock::now() < until)
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            return has(s.events_text(), text);
+        };
+        CHECK(said_soon(said + "your messages in it are not sent until one does"));
+        CHECK(said_soon("service: nothing automatic is sent in it until one does"));
+        CHECK(!has(s.events_text(), empty.string()));
+        SisSend send;
+        send.service = "amateur";
+        std::string why;
+        CHECK(!s.link->submit(send, &why));
+        CHECK(why == said + "this message is not sent");
+        send.service = "mars";
+        send.automatic = true;
+        CHECK(!s.link->submit(send, &why));
+        CHECK(why == "no station controller answers for the mars service: nothing automatic is sent in it");
+        // The name comes from outside: the link has no service tables of its own.
+        s.link->set_shown([](const std::string&) { return std::string("SHOWN"); });
+        CHECK(!s.link->submit(send, &why));
+        CHECK(why == "no station controller answers for the SHOWN service: nothing automatic is sent in it");
     }
 
     fs::remove_all(base);

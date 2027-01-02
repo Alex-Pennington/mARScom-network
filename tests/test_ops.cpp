@@ -130,6 +130,21 @@ int main() {
     CHECK(ok(r) && num(r, "imported") == 5);
     CHECK(first(r, "dropped_columns").s == "phone" && !str(r, "note").empty());
     CHECK(first(r, "errors").s.find("line 7") == 0);
+    // A save that changes nothing keeps the entry's source (mARScom-web#67).
+    {
+        auto save = [&](const char* note) {
+            CHECK(ok(call(a, {{"cmd", "book_put"}, {"world", "mars"}, {"name", "STA-B"}, {"ri", "RXXXB"},
+                              {"ale", "STAB"}, {"note", note}})));
+            return str(first(call(a, {{"cmd", "book_get"}, {"name", "STA-B"}}), "entries"), "source");
+        };
+        CHECK(save("practice station") == "test");
+        CHECK(save("changed") == "local");
+        // An import gives its own source, also when every field is as stored.
+        CHECK(ok(call(a, {{"cmd", "book_import"}, {"source", "install"}, {"service", "mars"},
+                          {"csv", "name,ri,ale,note\nSTA-B,RXXXB,STAB,changed\n"}})));
+        CHECK(str(first(call(a, {{"cmd", "book_get"}, {"name", "STA-B"}}), "entries"), "source") == "install");
+        CHECK(save("changed") == "install");
+    }
 
     r = call(a, {{"cmd", "book_resolve"}, {"to", "exer net"}});
     CHECK(ok(r) && r.get("stations")->arr.size() == 2);
