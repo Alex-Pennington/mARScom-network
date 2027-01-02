@@ -683,9 +683,15 @@ struct Routing {
         s.reset();
         up();
     }
+    // The incoming row the BBS routes: the same text comes in twice, as the modem decode
+    // (DEC-..., state "unverified": apps src/core.cpp:2137 store_in, host/receive.inc:19) and as
+    // the plain traffic (PLAIN-..., state "received"/"overheard": src/core.cpp:3459). The BBS
+    // takes only those two states (apps src/bbs.cpp:1264, host/forwarding.inc:230), so the state
+    // (Message::state, src/store.h:34) picks the row, never the order of list().
     std::string in_id() {
         for (auto& m : s->core->list(1000))
-            if (m.direction == "in" && m.state != "garbled" && has(m.body, kText)) return m.id;
+            if (m.direction == "in" && (m.state == "received" || m.state == "overheard") && has(m.body, kText))
+                return m.id;
         return "";
     }
     std::vector<Message> out_to(const std::string& dst) {
@@ -702,6 +708,11 @@ struct Routing {
             for (auto& x : rows->arr)
                 if (str(x, "msg_id") == in) return x;
         return JsonValue();
+    }
+    // The routed message has its BBS row, and the row is the one in_id() picks: a wrong pick fails here.
+    bool row_is_routed() {
+        const JsonValue r = row();
+        return !in.empty() && str(r, "msg_id") == in_id() && str(r, "msg_id") == in;
     }
     // Pumps the BBS until cond holds (the engine's thread is not started: each pump is the test's).
     bool pump_until(const std::function<bool()>& cond, int ms = 5000) {
@@ -743,9 +754,7 @@ struct Routing {
     // (host/delivery.inc:40-49). The copy's id.
     std::string handed_and_refused(bool standing) {
         const std::string one = standing ? copy_to("FARONE") : copy_written("FARONE");
-        // send_routed submits the copy and only then writes the row (host/forwarding.inc:104/110
-        // submit, 133 save), so the row may still be the old one when the copy is seen.
-        SETUP(wait_for([&] { return str(row(), "out_id") == one; }, 5000));
+        SETUP(row_is_routed());
         SETUP(str(row(), "state") == "queued" && num(row(), "ale_pos") == 0 && str(row(), "out_id") == one);
         if (!standing) {
             SETUP(s->state(one) == "written" && f.count_reqs() == 0);
@@ -783,12 +792,11 @@ int main() {
     run_case("R0", [&] {
         Routing r(base, "R0", false);
         const std::string one = r.copy_written("FARONE");
+        SETUP(r.row_is_routed());
         SETUP(flag(r.s->y(one), "asked"));
         SETUP(wait_for([&] { return r.f.count_reqs() == 1; }, 5000));
         r.fails(one);
         const std::string two = r.copy_to("FARTWO");
-        // Same order (submit, then the row at host/forwarding.inc:133): wait for the row to name the copy.
-        SETUP(wait_for([&] { return str(r.row(), "out_id") == two; }, 5000));
         CHECK(two != one && num(r.row(), "ale_pos") == 1 && str(r.row(), "out_id") == two);
     });
 
