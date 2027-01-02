@@ -49,9 +49,11 @@ using namespace pna;
 namespace fs = std::filesystem;
 
 // Every wait is for something that must happen, so its limit only ends a run
-// that has failed. A slow computer gets far longer than `ms`; a fast one goes
-// on as soon as the thing has happened.
-static constexpr int kSlowMs = 3600000;
+// that has failed. A slow computer gets far longer than `ms` (at least kSlowMs); a fast
+// one goes on as soon as the thing has happened. Each wait here is for an event of a few
+// seconds, so the floor is 4 minutes, not the hour of test_sis_controller: a failed wait
+// ends its case in minutes.
+static constexpr int kSlowMs = 240000;
 static bool wait_for(const std::function<bool()>& cond, int ms) {
     auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(ms, kSlowMs));
     while (std::chrono::steady_clock::now() < until) {
@@ -78,6 +80,25 @@ static long long num(const JsonValue& v, const char* k) {
     const JsonValue* x = v.is_object() ? v.get(k) : nullptr;
     return x && x->type == JsonValue::Type::Number ? static_cast<long long>(x->n) : -999;
 }
+// A check in the setup of a case: a failure is counted and printed as CHECK does, and ends
+// the case at once (the exception is caught in run_case), so a later wait that can only
+// fail does not run on.
+struct SetupFailed {};
+#define SETUP(cond)                                                                           \
+    do {                                                                                      \
+        if (!(cond)) {                                                                        \
+            ++check::failures();                                                              \
+            std::cout << __FILE__ << ":" << __LINE__ << ": CHECK failed (case ends): " #cond "\n"; \
+            throw SetupFailed{};                                                              \
+        }                                                                                     \
+    } while (0)
+static void run_case(const char* name, const std::function<void()>& body) {
+    try {
+        body();
+    } catch (const SetupFailed&) {
+        std::cout << "  case " << name << " ended at a failed setup check\n";
+    }
+}
 static bool has(const std::string& s, const std::string& p) { return s.find(p) != std::string::npos; }
 
 static int listen_on(const fs::path& p) {
@@ -86,9 +107,9 @@ static int listen_on(const fs::path& p) {
     a.sun_family = AF_UNIX;
     std::strncpy(a.sun_path, p.c_str(), sizeof a.sun_path - 1);
     ::unlink(p.c_str());
-    CHECK(p.string().size() < sizeof a.sun_path);
-    CHECK(::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0);
-    CHECK(::listen(fd, 8) == 0);
+    SETUP(p.string().size() < sizeof a.sun_path);
+    SETUP(::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0);
+    SETUP(::listen(fd, 8) == 0);
     return fd;
 }
 
@@ -535,7 +556,7 @@ struct Station {
         // The channel plan's labels, in their services (made-up dials).
         for (auto& [label, khz, svc] : std::vector<std::tuple<std::string, std::string, std::string>>{
                  {"P1", "5000", "mars"}, {"P2", "5300", "mars"}, {"AMX", "15000", "amateur"}})
-            CHECK(ok(call(*core, {{"cmd", "channel_put"}, {"name", label}, {"frequency", khz}, {"service", svc}})));
+            SETUP(ok(call(*core, {{"cmd", "channel_put"}, {"name", label}, {"frequency", khz}, {"service", svc}})));
         SisLinkConfig sc;
         sc.dir = sock_dir.string();
         sc.reconnect_ms = 200;
@@ -630,22 +651,22 @@ struct Routing {
         f.mode = "hold";  // the controller keeps each request until the test answers it
         f.start({"mars", "amateur"});
         up();
-        CHECK(ok(call(*s->core, {{"cmd", "bbs_set"}, {"machine_mode", "true"}, {"routing", "true"},
+        SETUP(ok(call(*s->core, {{"cmd", "bbs_set"}, {"machine_mode", "true"}, {"routing", "true"},
                                  {"accept", "all"}, {"ack_delay_ms", "0"}})));
-        CHECK(ok(call(*s->core, {{"cmd", "route_set"}, {"service", "mars"}, {"match", "UHW"}, {"route", "ALE WEST"},
+        SETUP(ok(call(*s->core, {{"cmd", "route_set"}, {"service", "mars"}, {"match", "UHW"}, {"route", "ALE WEST"},
                                  {"ale", "FARONE,FARTWO,FARTRI"}})));
         if (standing) {
             // The operator's standing routing grant (gale_key.h), by its question and y.
             JsonValue prep = parsed(call(*s->core, {{"cmd", "standing_prepare"}, {"mode", "routing"}, {"service", "mars"}}));
-            CHECK(flag(prep, "ok"));
+            SETUP(flag(prep, "ok"));
             s->now = s->now + 2;
             JsonValue grant = parsed(call(*s->core, {{"cmd", "key_confirm"}, {"prepare_id", str(prep, "prepare_id")},
                                                      {"confirm", "Y"}}));
-            CHECK(flag(grant, "ok") && flag(grant, "on"));
+            SETUP(flag(grant, "ok") && flag(grant, "on"));
         }
-        CHECK(f.indicate("mars", 13, s5066::unidata_indication(0, 13, s5066::kBroadcastAddress,
+        SETUP(f.indicate("mars", 13, s5066::unidata_indication(0, 13, s5066::kBroadcastAddress,
                                                                 s5066::kNonArqBroadcast, 0, 0, traffic())));
-        CHECK(wait_for([&] { return !(in = in_id()).empty(); }, 5000));
+        SETUP(wait_for([&] { return !(in = in_id()).empty(); }, 5000));
     }
     ~Routing() {
         s.reset();
@@ -654,7 +675,7 @@ struct Routing {
     // The core on this station's store, started (again).
     void up() {
         s = std::make_unique<Station>(dir, base, real_times);
-        CHECK(wait_for([&] { return s->link->bound("mars", false) && s->link->bound("mars", true); }, 5000));
+        SETUP(wait_for([&] { return s->link->bound("mars", false) && s->link->bound("mars", true); }, 5000));
         engine = &bbs::engine(*s->core);
     }
     // The core stops and starts again on the same store, as a restart of the service.
@@ -699,11 +720,20 @@ struct Routing {
     // The copy to `dst`, once the BBS has made it.
     std::string copy_to(const std::string& dst) {
         std::string id;
-        CHECK(pump_until([&] {
+        SETUP(pump_until([&] {
             auto o = out_to(dst);
             if (!o.empty()) id = o[0].id;
             return !id.empty();
         }));
+        return id;
+    }
+    // The copy to `dst`, and then its state "written": the burst is in the outbox and the
+    // controller not yet asked. A y before that is refused by key_prepare (host/controller.inc:
+    // 89-105 key_item, 67-68 key_checks: the message is "queued", not a written burst), so the
+    // operator's y waits for this, as test_sis_controller's written().
+    std::string copy_written(const std::string& dst) {
+        const std::string id = copy_to(dst);
+        SETUP(wait_for([&] { return s->state(id) == "written"; }, 10000));
         return id;
     }
     // The BBS routed the message to the rule's first address (host/forwarding.inc:20-33
@@ -712,22 +742,22 @@ struct Routing {
     // written_automatic), else by the operator's y. The operator's cancel is refused
     // (host/delivery.inc:40-49). The copy's id.
     std::string handed_and_refused(bool standing) {
-        const std::string one = copy_to("FARONE");
-        CHECK(str(row(), "state") == "queued" && num(row(), "ale_pos") == 0 && str(row(), "out_id") == one);
+        const std::string one = standing ? copy_to("FARONE") : copy_written("FARONE");
+        SETUP(str(row(), "state") == "queued" && num(row(), "ale_pos") == 0 && str(row(), "out_id") == one);
         if (!standing) {
-            CHECK(s->state(one) == "written" && f.count_reqs() == 0);
-            CHECK(flag(s->y(one), "asked"));
+            SETUP(s->state(one) == "written" && f.count_reqs() == 0);
+            SETUP(flag(s->y(one), "asked"));
         }
-        CHECK(wait_for([&] { return f.count_reqs() == 1; }, 5000));
+        SETUP(wait_for([&] { return f.count_reqs() == 1; }, 5000));
         std::string why;
-        CHECK(!s->core->cancel(one, &why) && s->state(one) == "written");
-        CHECK(has(why, "is already with the transmitter and can be on the air"));
+        SETUP(!s->core->cancel(one, &why) && s->state(one) == "written");
+        SETUP(has(why, "is already with the transmitter and can be on the air"));
         return one;
     }
     // The transmission fails: the controller refuses it.
     void fails(const std::string& id) {
-        CHECK(f.answer_one(false));
-        CHECK(wait_for([&] { return s->state(id) == "failed"; }, 5000));
+        SETUP(f.answer_one(false));
+        SETUP(wait_for([&] { return s->state(id) == "failed"; }, 5000));
     }
     // Nothing goes on: no copy to the second or third address and no further request to the
     // controller. The BBS row is not asserted: the repair may mark it.
@@ -747,46 +777,46 @@ int main() {
 
     // ---- control: no cancel. A failed copy goes on to the rule's next address
     //      (host/forwarding.inc:455-500 next_ale). Passes before and after the repair.
-    {
+    run_case("R0", [&] {
         Routing r(base, "R0", false);
-        const std::string one = r.copy_to("FARONE");
-        CHECK(flag(r.s->y(one), "asked"));
-        CHECK(wait_for([&] { return r.f.count_reqs() == 1; }, 5000));
+        const std::string one = r.copy_written("FARONE");
+        SETUP(flag(r.s->y(one), "asked"));
+        SETUP(wait_for([&] { return r.f.count_reqs() == 1; }, 5000));
         r.fails(one);
         const std::string two = r.copy_to("FARTWO");
         CHECK(two != one && num(r.row(), "ale_pos") == 1 && str(r.row(), "out_id") == two);
-    }
+    });
 
     // ---- refused cancel, standing routing on: no next copy.
     //      Fails at e7f6f2a: next_ale takes any failed copy with no receipt and calls the next
     //      address (host/forwarding.inc:455-460, 491-499); cancel kept no trace of the refusal
     //      (host/delivery.inc:44-48 returns before any write), so a copy goes to FARTWO and,
     //      under the grant, is handed down by itself.
-    {
+    run_case("RS", [&] {
         Routing r(base, "RS", true);
         const std::string one = r.handed_and_refused(true);
         r.fails(one);
         r.pump_a_while();
         r.nothing_further(one);
-    }
+    });
 
     // ---- refused cancel, standing routing off (the operator's y): no next copy.
     //      Fails at e7f6f2a for the same reason (host/forwarding.inc:455-460, 491-499): a copy to
     //      FARTWO is written (it waits for a y, so the controller gets no request).
-    {
+    run_case("RY", [&] {
         Routing r(base, "RY", false);
         const std::string one = r.handed_and_refused(false);
         r.fails(one);
         r.pump_a_while();
         r.nothing_further(one);
-    }
+    });
 
     // ---- refused cancel; the BBS's routing is off when the copy fails and on again after:
     //      still no next copy.
     //      Fails at e7f6f2a: next_ale sets the row "due" at the next address and send_routed
     //      waits while routing is off (host/forwarding.inc:36-46, apps appliance/src/bbs.cpp.in:758);
     //      when routing is on again the pump's due loop sends it (host/forwarding.inc:420-435).
-    {
+    run_case("RF", [&] {
         Routing r(base, "RF", true);
         const std::string one = r.handed_and_refused(true);
         CHECK(ok(call(*r.s->core, {{"cmd", "bbs_set"}, {"routing", "false"}})));
@@ -795,7 +825,7 @@ int main() {
         CHECK(ok(call(*r.s->core, {{"cmd", "bbs_set"}, {"routing", "true"}})));
         r.pump_a_while();
         r.nothing_further(one);
-    }
+    });
 
     // ---- refused cancel, the copy fails, then the core restarts before the BBS pumps:
     //      still no next copy. (The restart point picked: between the failure and the next pump.
@@ -804,7 +834,7 @@ int main() {
     //      bbs_routed "queued" with its out_id; the copy "failed"), and the refusal was kept
     //      nowhere, not even in memory (host/delivery.inc:44-48), so after the restart it calls
     //      FARTWO.
-    {
+    run_case("RR", [&] {
         Routing r(base, "RR", false);
         const std::string one = r.handed_and_refused(false);
         r.fails(one);
@@ -818,7 +848,7 @@ int main() {
         CHECK(r.out_to("FARTWO").empty());
         CHECK(r.out_to("FARTRI").empty());
         CHECK(r.f.count_reqs() == 1);
-    }
+    });
 
     fs::remove_all(base);
     return check::report("test_refused_cancel");
