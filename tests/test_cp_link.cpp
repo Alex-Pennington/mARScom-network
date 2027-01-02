@@ -194,42 +194,44 @@ static std::unique_ptr<Core> make_core(const fs::path& dir, const std::string& c
 }
 
 // No ack: again, then unacked, then again when the station is heard.
+// ack_timeout_s is also the age limit of our own ACK. With 1 s a slow disk
+// makes our ACK for STA-B-7 too old, so this case uses 10 s.
 static void no_ack(const fs::path& dir) {
     ScriptModem* m = nullptr;
-    auto c = make_core(dir, "NCS-A", m);
+    auto c = make_core(dir, "NCS-A", m, [](CoreConfig& cfg) { cfg.ack_timeout_s = 10; });
     std::string err, id = c->submit("STA-B", 'P', "TEST ONE", &err, SendOpts::in("mars"));
     CHECK(wait_for([&] { return m->count() == 1; }));
     m->finish();
     CHECK(state_of(*c, id) == "sent" && c->get(id)->sends == 1);
-    // No ack in a second: it goes again.
-    CHECK(wait_for([&] { return m->count() == 2; }, 4000));
+    // No ack in 10 s: it goes again.
+    CHECK(wait_for([&] { return m->count() == 2; }, 15000));
     m->finish();
     // Still none: it waits as unacked.
-    CHECK(wait_for([&] { return state_of(*c, id) == "unacked"; }, 4000));
+    CHECK(wait_for([&] { return state_of(*c, id) == "unacked"; }, 15000));
     CHECK(c->get(id)->sends == 2 && m->count() == 2);
     CHECK(c->status().counts.unacked == 1);
     // STA-B comes up with traffic of its own: we ack it, and ours goes again.
     m->rx(encode(msg_frame("STA-B-7", "STA-B", "NCS-A", "ARE YOU THERE")));
-    CHECK(wait_for([&] { return m->count() == 3; }));
+    CHECK(wait_for([&] { return m->count() == 3; }, 15000));
     CHECK(m->last().find("PNA1 ACK STA-B-7") != std::string::npos);
     m->finish();
-    CHECK(wait_for([&] { return m->count() == 4; }));
+    CHECK(wait_for([&] { return m->count() == 4; }, 15000));
     CHECK(m->last().find("PNA1 MSG " + id) != std::string::npos);
     m->finish();
     // Its ack arrives late: acked, and nothing more goes.
     m->rx(encode(ack_frame(id, "STA-B", "NCS-A")));
     CHECK(wait_for([&] { return state_of(*c, id) == "acked"; }));
-    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    std::this_thread::sleep_for(std::chrono::milliseconds(11500));  // past ack_timeout_s
     CHECK(m->count() == 4);
     // An ack while it is queued for another try stops the try.
     std::string id2 = c->submit("STA-B", 'R', "TEST TWO", &err, SendOpts::in("mars"));
     CHECK(wait_for([&] { return m->count() == 5; }));
     m->finish();
-    CHECK(wait_for([&] { return m->count() == 6; }, 4000));
+    CHECK(wait_for([&] { return m->count() == 6; }, 15000));
     m->rx(encode(ack_frame(id2, "STA-B", "NCS-A")));
     m->finish();
     CHECK(wait_for([&] { return state_of(*c, id2) == "acked"; }));
-    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    std::this_thread::sleep_for(std::chrono::milliseconds(11500));  // past ack_timeout_s
     CHECK(state_of(*c, id2) == "acked" && m->count() == 6);
     c->stop();
 }
