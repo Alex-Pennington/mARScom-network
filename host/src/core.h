@@ -432,6 +432,10 @@ public:
     bool hold(const std::string& id, std::string* error);     // queued -> held
     bool release(const std::string& id, std::string* error);  // held -> queued
     bool requeue(const std::string& id, std::string* error);  // failed, unacked, cancelled, expired -> queued
+    // The operator asked to cancel this outgoing message and was refused,
+    // because the controller had it. Until he orders it again (requeue,
+    // release, y), the BBS calls no further address for it.
+    bool stop_asked(const std::string& id);
 
     // Orderwire: operator-to-operator text, sent as typed with no frame, no
     // serial and no ack, ahead of traffic. Not kept as a message; the log
@@ -620,6 +624,9 @@ private:
     // operator's own (no standing mode): only his y keys it, so the core never
     // writes it again by itself. Caller holds mu_.
     bool waits_for_y(const std::string& id);
+    // The mark behind stop_asked, in the store. Caller holds mu_.
+    bool stop_marked(const std::string& id);
+    void set_stop_mark(const std::string& id, bool v);
     void no_ack(const Message& m, const std::string& why);
     void loose_in(const std::string& bytes, Hearings& hearings);
     void flush_loose();

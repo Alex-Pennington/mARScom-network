@@ -142,6 +142,7 @@ bool Core::claim_key(const KeyItem& it, std::string* error, const std::function<
         if (error) *error = "the controller already has " + it.burst;
         return false;
     }
+    set_stop_mark(it.msg_id, false);  // his y orders it again
     try {
         g.commit();
     } catch (const std::exception& e) {
@@ -305,6 +306,9 @@ void Core::key_automatic() {
     const auto now = std::chrono::steady_clock::now();
     for (auto& r : store_.written_automatic(16)) {
         if (std::find(on.begin(), on.end(), r.mode) == on.end() || key_queued_.count(r.id)) continue;
+        // The operator asked to cancel it while the controller had it, and it
+        // stands written again (gale-key never got the request): no grant keys it.
+        if (stop_marked(r.id)) continue;
         if (auto t = key_retry_.find(r.id); t != key_retry_.end()) {
             if (now < t->second) continue;
             key_retry_.erase(t);
