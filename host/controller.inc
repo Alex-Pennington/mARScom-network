@@ -222,6 +222,15 @@ size_t Core::answer_bursts() {
     return answer_bursts_.size();
 }
 
+double Core::answer_now() {
+    if (gk_) return gk_->now();
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool Core::answer_too_late(double at) {
+    return at > 0 && cfg_.ack_timeout_s > 0 && answer_now() - at > cfg_.ack_timeout_s;
+}
+
 // Caller holds mu_. ACK and orderwire bursts: keyed under standing machine
 // only, MARS only, on the channel they were written on (ask 40).
 void Core::key_answers(bool machine_on) {
@@ -240,12 +249,15 @@ void Core::key_answers(bool machine_on) {
             why = "the controller reported no channel when it was written: never handed down";
         if (why.empty())
             if (Route rt = route_for(a.world, a.dst, a.channel); !rt.ok) why = rt.refusal;
+        const bool late = answer_too_late(a.at);
+        if (late) why = "too late";
         if (!why.empty()) {
             // Never to be keyed: said once, and not held any longer.
             log(a.about, a.what + " (" + burst + ") not handed to the controller: " + why);
             store_.frame_ack(a.about, "refused", why);
             key_told_.erase(burst);
             it = answer_bursts_.erase(it);
+            if (late) modem_->drop_burst(burst);
             continue;
         }
         ++it;
@@ -269,6 +281,7 @@ void Core::key_answers(bool machine_on) {
                 if (emcon_.on() || x->second.asked || !auto_refusal(x->second.dst, x->second.world, "machine").empty())
                     return false;
                 if (it.machine_epoch && gk_->machine_epoch(it.service) != it.machine_epoch) return false;
+                if (answer_too_late(x->second.at)) return false;  // the loop discards it
                 // The route function again, as it goes.
                 if (!route_for(x->second.world, x->second.dst, x->second.channel).ok) return false;
                 x->second.asked = true;

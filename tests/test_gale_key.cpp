@@ -1862,6 +1862,30 @@ int main() {
         CHECK(wait_for([&] { return has(s.events_text(), "TEST-HAM4 is a station of the amateur service"); }, 10000));
         // A burst that will never be keyed is not held: answers_written goes back.
         CHECK(wait_for([&] { return s.core->answer_bursts() == before; }, 3000));
+
+        // ---- an ACK older than ack_timeout_s (600 s here) is not keyed ----
+        // The controller does not answer, then answers again after the sender
+        // has stopped waiting. Only the core's clock moves on; no real wait.
+        const int keys = f.count("key");
+        f.stop();
+        Frame late = in;
+        late.id = "FARSTN-7";
+        late.body = "AN ACK THAT WAITS";
+        hear("late_5000kHz", late, "P1");
+        CHECK(wait_for([&] { return s.core->answer_bursts() == before + 1; }, 10000));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));  // the key request finds nobody
+        s.now = s.now + 601;
+        f.start();
+        CHECK(wait_for([&] { return !lines_of(*s.core, "FARSTN-7", "too late").empty() || f.count("key") > keys; },
+                       40000));
+        CHECK(f.count("key") == keys);
+        CHECK(!lines_of(*s.core, "FARSTN-7", "too late").empty());
+        CHECK(s.core->answer_bursts() == before);
+        // A fresh ACK still goes out.
+        late.id = "FARSTN-6";
+        late.body = "A FRESH ACK";
+        hear("fresh6_5000kHz", late, "P1");
+        CHECK(wait_for([&] { return f.count("key") == keys + 1; }, 10000));
     }
 
     // ---- radio_channel is the controller's report, not a label the core was told

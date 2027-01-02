@@ -667,12 +667,19 @@ private:
         std::string raw;
         bool orderwire = false;
         std::string world;  // the service of the message it answers ("" none)
+        double at = 0;      // answer_now() at reception (0: no age limit)
     };
+    // Seconds, for the age of an automatic answer: gale-key's clock when there
+    // is one, else the steady clock.
+    double answer_now();
+    // The answer is older than the sender waits (ack_timeout_s).
+    bool answer_too_late(double at);
     std::deque<Answer> acks_;
     bool sent_with_ack_waiting_ = false;
     std::optional<Frame> on_air_;      // what the modem is sending now
     std::string answer_service_;
     uint64_t answer_epoch_ = 0;
+    double answer_at_ = 0;
     bool on_air_orderwire_ = false;
     bool on_air_plain_ = false;        // ... as bare text, no PNA1 frame
     std::string written_burst_;        // the send ended as this outbox file, not on the air yet
@@ -770,6 +777,7 @@ private:
         std::string dst, world, channel;  // world: the service
         bool queued = false;  // handed to gale-key's thread, not yet claimed
         bool asked = false;   // gale-key was sent its key
+        double at = 0;        // its message's reception, as Answer::at
         std::chrono::steady_clock::time_point retry{};  // gale-key wasn't reached: not before
     };
     std::map<std::string, AnswerBurst> answer_bursts_;  // by burst file name

@@ -178,6 +178,8 @@ void Core::tick() {
         // The airtime point: an ACK is an automatic send, so the table of the
         // message it answers must allow it, and so must the station's own.
         std::string why = a.orderwire ? station_refusal(a.f.dst, "ack") : auto_refusal(a.f.dst, a.world, "ack");
+        // The sender has stopped waiting: this answer is not sent.
+        if (answer_too_late(a.at)) why = "too late";
         if (!why.empty()) {
             acks_.pop_front();
             sent_with_ack_waiting_ = false;
@@ -191,6 +193,7 @@ void Core::tick() {
             sent_with_ack_waiting_ = false;
             answer_service_ = a.world;
             answer_epoch_ = a.machine_epoch;
+            answer_at_ = a.at;
             on_air_orderwire_ = a.orderwire;
             on_air_ = a.f;
             on_air_plain_ = !a.raw.empty();
@@ -343,6 +346,7 @@ void Core::handle_tx_done(bool ok, const std::string& err) {
             a.dst = f.dst;
             a.world = answer_service_;
             a.machine_epoch = answer_epoch_;
+            a.at = answer_at_;
             a.channel = sis_link() ? std::string() : radio_label_locked();  // the controller chooses it
             answer_bursts_[burst] = a;
             log(a.about, a.what + " written to the outbox as " + burst +
