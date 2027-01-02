@@ -67,6 +67,7 @@ tests/test_parts.cpp
 tests/test_qsl_any.cpp
 tests/test_receipt_address.cpp
 tests/test_receipt_back.cpp
+tests/test_refused_cancel.cpp
 tests/test_route_next.cpp
 tests/test_rx_service_link.cpp
 tests/test_s5066.cpp
