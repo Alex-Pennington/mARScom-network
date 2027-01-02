@@ -254,7 +254,9 @@ public:
         std::string station, kind, tag, state, sent_id;
         int64_t asked = 0, at = 0;  // when asked; when the resend went or goes
     };
-    void put_part_ask(const PartAsk& a);  // a new row; an existing one is kept
+    // A new row; an existing one is kept. An "unchecked" row takes the state and the
+    // station of a later check, a "dropped" row only the station.
+    void put_part_ask(const PartAsk& a);
     void set_part_ask(const std::string& request_id, int part, const std::string& state, const std::string& sent_id,
                       int64_t at);
     std::vector<PartAsk> part_asks(const std::string& state = "");  // one state, or all

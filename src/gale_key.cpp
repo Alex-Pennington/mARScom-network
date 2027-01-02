@@ -1834,6 +1834,8 @@ void GaleKey::take_radio(const GaleKeyReply& r) {
     const auto* keyer = r.answered && r.ok ? member(r.body, "keyer") : nullptr;
     ctl_.keyer = keyer ? text_of(*keyer, "state") : std::string();
     if (ctl_.keyer != "answering" && ctl_.keyer != "not answering" && ctl_.keyer != "not known") ctl_.keyer.clear();
+    const auto* none = r.answered && r.ok ? member(r.body, "no_radio") : nullptr;
+    ctl_.no_radio = none && none->type == JsonValue::Type::Bool && none->b;
     radio_ = rr;
     if (got) {
         ctl_.answered = true;
@@ -2228,7 +2230,12 @@ std::string GaleKey::send_channel(const std::string& service, std::string* why) 
                 w = no_frequency(text_of(e, "why"));
                 break;
             }
-    if (why) *why = w.empty() ? "no channel for service " + shown_(service) : w;
+    if (why) {
+        *why = w.empty() ? "no channel for service " + shown_(service) : w;
+        // radio = none: say that first, or the operator reads only a channel fault (web#67).
+        const JsonValue* none = r.ok ? member(r.body, "no_radio") : nullptr;
+        if (none && none->type == JsonValue::Type::Bool && none->b) *why = "this station has no transmitter; " + *why;
+    }
     return "";
 }
 
