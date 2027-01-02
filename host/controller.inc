@@ -372,10 +372,17 @@ namespace {
 // answer nor BURST.key.json has a field for a cut, so the start of the reason
 // tells it: gale-key writes "cut: <cause>" ("keyed, then cut short: " before it
 // in BURST.key.json), a radio head "cut on the air: <cause>". A part of such a
-// frame, or all of it, went out.
+// frame, or all of it, went out. The controller's 5066 link says "not delivered: <why>"
+// (arq_ctl.py reject_text): the far node did not confirm, and only its own two
+// sentences say whether this station transmitted.
 std::string unsent_words(const std::string& why, bool undelivered) {
     const auto has = [&](const char* s) { return why.find(s) != std::string::npos; };
     const auto starts = [&](const char* s) { return why.rfind(s, 0) == 0; };
+    if (starts("not delivered: ")) {
+        if (starts("not delivered: this station did not transmit: ")) return "not keyed";
+        if (starts("not delivered: this station has no confirmed transmission: ")) return "may have gone out";
+        return "ARQ delivery failed";
+    }
     if (starts("cut on the air: ") || starts("cut: ") || starts("keyed, then cut short: ")) return "stopped on the air";
     // No proof either way: a radio head says so, and gale-key after a restart mid-key.
     if (has("may have gone out") || has("may have partly transmitted")) return "may have gone out";
@@ -426,12 +433,29 @@ void Core::handle_key_result(const std::string& burst, bool keyed, const std::st
         return;
     }
     y_undo_.erase(m->id);  // its result is in: no y of it is answered n now
-    // Cancelled while the controller had it (no result came in time), and it
-    // keyed after all: it was transmitted, and the state says so. Nothing more
-    // is sent: no acknowledgement is waited for.
-    if (keyed && m->state == "cancelled") {
-        store_.mark_sent(m->id, 0, delivered);
-        log(m->id, burst + " " + kd + ": it was transmitted before the cancel could apply, so it is shown as sent");
+    // Cancelled while the controller had it (no result came in time), and its
+    // result comes now.
+    if (m->state == "cancelled") {
+        // The note that its result was unknown is no longer true.
+        std::string note = m->last_error;
+        const std::string unknown_note = std::string("; ") + kSisResultUnknown;
+        if (auto at = note.find(unknown_note); at != std::string::npos) note.erase(at, unknown_note.size());
+        // Keyed after all: it was transmitted, and the state says so. Nothing
+        // more is sent: no acknowledgement is waited for.
+        if (keyed) {
+            if (note != m->last_error) store_.set_state(m->id, "cancelled", note);
+            store_.mark_sent(m->id, 0, delivered);
+            log(m->id, burst + " " + kd + ": it was transmitted before the cancel could apply, so it is shown as sent");
+            return;
+        }
+        // A failure that can have gone on the air: the message says so. It
+        // stays cancelled, so nothing sends it again.
+        if (failure != "not keyed") {
+            const std::string words = "; " + failure + ": " + (why.empty() ? by + " gave no reason" : why);
+            if (note.find(words) == std::string::npos) note += words;
+        }
+        if (note != m->last_error) store_.set_state(m->id, "cancelled", note);
+        log(m->id, burst + " " + said + " (it stays cancelled)");
         return;
     }
     // A message failed as "result unknown" is still this burst's, and its
@@ -487,8 +511,16 @@ void Core::handle_key_unknown(const std::string& burst, const std::string& why) 
         log("", burst + ": " + said + " (an ack, an orderwire or traffic no longer held)");
         return;
     }
-    // Cancelled while the controller had it: "cancelled" would say it was not sent.
-    if (m->state != "written" && m->state != "cancelled") {
+    // Cancelled while the controller had it: it stays cancelled, as a failed
+    // message is one the core may send again by itself (the BBS calls the
+    // rule's next address). The reason says it may have been transmitted.
+    if (m->state == "cancelled") {
+        if (m->last_error.find(why) == std::string::npos)
+            store_.set_state(m->id, "cancelled", m->last_error.empty() ? why : m->last_error + "; " + why);
+        log(m->id, burst + ": " + said + "; it stays cancelled: " + why);
+        return;
+    }
+    if (m->state != "written") {
         log(m->id, burst + ": " + said + " (it is " + m->state + " now, so nothing changes)");
         return;
     }

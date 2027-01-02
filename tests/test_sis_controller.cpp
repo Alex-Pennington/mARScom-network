@@ -1043,10 +1043,15 @@ int main() {
                 {"stopped on the air", "keyed, then cut short: cut: EMCON is on"},
                 {"may have gone out", "EMCON is on: not known, may have gone out. This radio sends nothing now."},
                 {"keyed with a fault", "keyed, then: PTT off is not proved"},
-                {"not keyed", "EMCON is on: the frame was stopped before PTT on, and nothing was keyed"}};
+                {"not keyed", "EMCON is on: the frame was stopped before PTT on, and nothing was keyed"},
+                // The controller's own 5066 link: the core did not ask for ARQ.
+                {"not keyed", "not delivered: this station did not transmit: the radio was not free"},
+                {"may have gone out", "not delivered: this station has no confirmed transmission: no key result"},
+                {"ARQ delivery failed", "not delivered: the far station's node did not respond"}};
+            int n = 0;
             for (const auto& [words, why] : cuts) {
                 f.reject_why = why;
-                const std::string cut = s.written("FARSTN", "CUT " + words);
+                const std::string cut = s.written("FARSTN", "CUT " + std::to_string(++n) + " " + words);
                 CHECK(flag(s.y(cut), "asked"));
                 CHECK(wait_for([&] { return s.state(cut) == "failed"; }, 5000));
                 const auto got = s.core->get(cut);
@@ -1686,6 +1691,139 @@ int main() {
         f.stop();
     }
 
+    // ---- cancelled while the controller had it, then the result is unknown: it stays
+    //      cancelled, so the BBS does not send a new copy to the rule's next address
+    {
+        FakeController f;
+        f.dir = base;
+        f.mode = "hold";
+        f.start({"mars", "amateur"});
+        Station s(base / "CU", base, [](SisLinkConfig& c) { c.settle_retry_ms = 60000; });
+        CHECK(wait_for([&] { return s.link->bound("mars", false); }, 5000));
+        bbs::Engine& engine = bbs::engine(*s.core);
+        CHECK(ok(call(*s.core, {{"cmd", "route_set"}, {"service", "mars"}, {"match", "UHW"}, {"route", "ALE WEST"},
+                                {"ale", "FARSTN,FARTWO"}})));
+        const std::string m = s.written("FARSTN", "ROUTED, CANCELLED, RESULT UNKNOWN");
+        const auto routed = [&] {
+            JsonValue r = parsed(call(*s.core, {{"cmd", "route_list"}}));
+            const JsonValue* rows = r.get("routed");
+            return rows && rows->is_array() && !rows->arr.empty() ? rows->arr[0] : JsonValue();
+        };
+        {
+            // The BBS row of a routed message whose copy to the first address is this one.
+            sqlite3* db = nullptr;
+            CHECK(sqlite3_open((s.dir / "AAA.db").string().c_str(), &db) == SQLITE_OK);
+            sqlite3_busy_timeout(db, 5000);
+            const std::string sql =
+                "INSERT INTO bbs_routed (msg_id, rule, state, out_id, due, at) SELECT 'ROUTED-1', id, 'queued', '" + m +
+                "', 0, 0 FROM bbs_rule LIMIT 1";
+            CHECK(sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+            CHECK(sqlite3_changes(db) == 1);
+            sqlite3_close(db);
+        }
+        s.core->set_cancel_wait(0);
+        CHECK(flag(s.y(m), "asked"));
+        CHECK(wait_for([&] { return f.count_reqs() == 1; }, 5000));
+        CHECK(ok(call(*s.core, {{"cmd", "cancel"}, {"id", m}})) && s.state(m) == "cancelled");
+        CHECK(wait_for([&] { return has(s.events_text(), "it stays cancelled: result unknown"); }, 10000));
+        engine.pump();
+        CHECK(s.state(m) == "cancelled");
+        CHECK(has(s.core->get(m)->last_error, "cancelled by ") && has(s.core->get(m)->last_error, kSisResultUnknown));
+        CHECK(str(routed(), "state") == "queued" && num(routed(), "ale_pos") == 0);
+        CHECK(!has(s.events_text(), "calling FARTWO"));
+        CHECK(s.core->list(100).size() == 1 && f.count_reqs() == 1);  // no new copy, nothing handed down again
+        // The answer comes late and says keyed: it is shown as sent, and the note is gone.
+        CHECK(f.answer_one(true));
+        CHECK(wait_for([&] { return s.state(m) == "sent"; }, 3000));
+        CHECK(!has(s.core->get(m)->last_error, kSisResultUnknown));
+        f.stop();
+    }
+
+    // ---- the result of a cancelled message comes after all: it stays cancelled, and says
+    //      when it can have gone on the air
+    {
+        FakeController f;
+        f.dir = base;
+        f.mode = "hold";
+        f.start({"mars", "amateur"});
+        Station s(base / "CR", base, [](SisLinkConfig& c) { c.settle_retry_ms = 60000; });
+        CHECK(wait_for([&] { return s.link->bound("mars", false); }, 5000));
+        s.core->set_cancel_wait(0);
+        const auto cancelled = [&](const std::string& body) {
+            const std::string m = s.written("FARSTN", body);
+            const size_t n = f.count_reqs();
+            CHECK(flag(s.y(m), "asked"));
+            CHECK(wait_for([&] { return f.count_reqs() == n + 1; }, 5000));
+            std::string why;
+            CHECK(s.core->cancel(m, &why) && s.state(m) == "cancelled");
+            return m;
+        };
+        const auto said = [&](const std::string& m) { return s.core->get(m)->last_error; };
+        const std::vector<std::pair<std::string, std::string>> on_air = {
+            {"stopped on the air", "cut: EMCON is on"},
+            {"may have gone out", "EMCON is on: not known, may have gone out. This radio sends nothing now."},
+            {"keyed with a fault", "keyed, then: PTT off is not proved"},
+            {"ARQ delivery failed", "not delivered: the far station's node did not respond"}};
+        for (const auto& [words, why] : on_air) {
+            const std::string m = cancelled("CANCELLED, THEN " + words);
+            f.reject_why = why;
+            CHECK(f.answer_one(false));
+            CHECK(wait_for([&] { return has(said(m), words + ": "); }, 5000));
+            CHECK(s.state(m) == "cancelled" && has(said(m), "cancelled by ") && has(said(m), why.substr(0, 30)));
+        }
+        // Unknown first, then "not keyed": the note that the result is unknown goes.
+        const std::string m = cancelled("CANCELLED, UNKNOWN, THEN NOT KEYED");
+        CHECK(wait_for([&] { return has(said(m), kSisResultUnknown); }, 10000));
+        f.reject_why = "EMCON is on: the frame was stopped before PTT on, and nothing was keyed";
+        CHECK(f.answer_one(false));
+        CHECK(wait_for([&] { return !has(said(m), kSisResultUnknown); }, 5000));
+        CHECK(s.state(m) == "cancelled" && has(said(m), "cancelled by ") && !has(said(m), "not keyed"));
+        f.stop();
+    }
+
+    // ---- cancel is refused as long as the controller can still hold the message, not for
+    //      300 s; with no controller after a restart it is accepted at that limit
+    {
+        // The station controller's own times: 600 + 270 + 270 + 10 = 1150 s.
+        const auto real_times = [](SisLinkConfig& c) {
+            c.ttl_seconds = 600;
+            c.answer_grace_s = 270;
+            c.settle_wait_s = 270;
+            c.settle_retry_ms = 60000;
+        };
+        std::string lost;
+        {
+            FakeController f;
+            f.dir = base;
+            f.mode = "hold";
+            f.start({"mars", "amateur"});
+            Station s(base / "CW", base, real_times);
+            CHECK(wait_for([&] { return s.link->bound("mars", false); }, 5000));
+            const std::string m = s.written("FARSTN", "HELD BY THE CONTROLLER");
+            CHECK(flag(s.y(m), "asked"));
+            CHECK(wait_for([&] { return f.count_reqs() == 1; }, 5000));
+            s.core->age_handed(m, 301);
+            std::string why;
+            CHECK(!s.core->cancel(m, &why) && s.state(m) == "written");
+            CHECK(has(why, "If no result comes in 20 minutes, cancel it again."));
+            CHECK(f.answer_one(false));
+            CHECK(wait_for([&] { return s.state(m) == "failed"; }, 5000));
+            CHECK(s.core->cancel(m, &why) && s.state(m) == "cancelled");
+            lost = s.written("FARSTN", "HANDED DOWN, THEN THE CORE STOPPED");
+            CHECK(flag(s.y(lost), "asked"));
+            CHECK(wait_for([&] { return f.count_reqs() == 2; }, 5000));
+            f.stop();
+        }
+        Station s(base / "CW", base, real_times);
+        CHECK(s.state(lost) == "written");
+        s.core->age_handed(lost, 1149);
+        std::string why;
+        CHECK(!s.core->cancel(lost, &why) && s.state(lost) == "written");
+        s.core->age_handed(lost, 2);
+        CHECK(s.core->cancel(lost, &why) && s.state(lost) == "cancelled");
+        CHECK(has(s.events_text(), "no result came, so it may have been transmitted"));
+    }
+
     // ---- the bound MTU governs: a controller binding 1024 refuses 1500 bytes before the y
     {
         FakeController f;
@@ -2023,7 +2161,8 @@ int main() {
         CHECK(!radio_checkin(net_id));
         f.set_delivered(4, "BOOT-1", 1);
         CHECK(settled(dec_id(a)));
-        CHECK(radio_checkin(net_id));
+        // The core writes the reception first and checks the station in after it.
+        CHECK(wait_for([&] { return radio_checkin(net_id); }, 6000));
         CHECK(!radio_checkin(other_id));
         JsonValue ra = rec(dec_id(a));
         CHECK(str(ra, "report") == "controller" && !ra.get("why"));

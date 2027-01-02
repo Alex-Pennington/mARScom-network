@@ -10,6 +10,14 @@ bool Core::handed_down(const Message& m, std::string* error) {
     return true;
 }
 
+int Core::cancel_wait_s() const {
+    if (cancel_wait_s_ >= 0) return cancel_wait_s_;
+    if (!sis_link()) return 300;
+    const auto& c = gk_->sis()->config();
+    const int ttl = c.ttl_seconds ? static_cast<int>(c.ttl_seconds) : 600;  // 0: no limit
+    return ttl + c.answer_grace_s + c.settle_wait_s + 10;
+}
+
 bool Core::cancel(const std::string& id, std::string* error, const std::string& by) {
     // Before the wait for the store: a y that waits for the same store must not
     // get it first and key what this answers "ok" to.
@@ -25,17 +33,19 @@ bool Core::cancel(const std::string& id, std::string* error, const std::string& 
         return refuse(error, id + " is " + m->state +
                                  "; only queued, held, written, sent, unacked or failed traffic can be cancelled");
     // A handed-down message is on its way to the air and the cancel cannot stop
-    // it, so it is not answered "ok" while its result can still come. After that
-    // time cancel is the way out for a message whose result never came.
+    // it, so it is not answered "ok" while its result can still come
+    // (cancel_wait_s). After that time cancel is the way out for a message whose
+    // result never came.
     std::string handed;
     const bool was_handed = handed_down(*m, &handed);
     if (was_handed) {
         const auto at = handed_at_.find(id);
         if (at != handed_at_.end() &&
-            std::chrono::steady_clock::now() - at->second < std::chrono::seconds(cancel_wait_s_)) {
+            std::chrono::steady_clock::now() - at->second < std::chrono::seconds(cancel_wait_s())) {
             log(id, "cancel by " + by + " not done: it was already handed to the station controller");
             return refuse(error, id + " is already with the transmitter and can be on the air. Wait for its result. "
-                                      "If no result comes in 5 minutes, cancel it again.");
+                                      "If no result comes in " +
+                                      std::to_string((cancel_wait_s() + 59) / 60) + " minutes, cancel it again.");
         }
     }
     store_.set_state(id, "cancelled", "cancelled by " + by);
