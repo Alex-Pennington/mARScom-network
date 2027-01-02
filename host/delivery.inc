@@ -281,6 +281,7 @@ void Core::heard(const std::string& who, const std::set<std::string>& nacked) {
         if (sis_link() && m.world != rx_service_) continue;
         if (nacked.count(m.id)) continue;  // wait for a later, independent hearing
         if (waits_for_y(m.id)) continue;  // the operator's requeue sends it, never the core by itself
+        if (stop_marked(m.id)) continue;  // he asked to cancel it: only his requeue sends it again
         if (store_.out_receipt(m.id)) continue;  // the next hop receipted this copy
         Route rt = route_for(m.world.empty() ? std::string("(none)") : m.world, m.dst, m.channel);
         if (!rt.ok && !rt.no_table) {
@@ -310,6 +311,13 @@ void Core::no_ack(const Message& m, const std::string& why) {
         log(m.id, why + ", after " + std::to_string(m.sends) +
                       " send(s): unacked. The station controller keys it only on your y, so it is not written again "
                       "by itself: requeue it to send it again");
+        return;
+    }
+    // The operator asked to cancel it while the controller had it: it is not
+    // written again by itself.
+    if (stop_marked(m.id)) {
+        store_.set_state(m.id, "unacked", why);
+        log(m.id, why + ", after " + std::to_string(m.sends) + " send(s): unacked");
         return;
     }
     if (m.sends <= cfg_.ack_retries) {

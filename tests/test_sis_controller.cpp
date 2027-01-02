@@ -964,7 +964,7 @@ struct RoutedCopy {
         CHECK(ok(call(*s->core, {{"cmd", "bbs_set"}, {"machine_mode", "true"}, {"routing", "true"},
                                  {"accept", "all"}, {"ack_delay_ms", "0"}})));
         CHECK(ok(call(*s->core, {{"cmd", "route_set"}, {"service", "mars"}, {"match", "UHW"}, {"route", "ALE WEST"},
-                                 {"ale", "FARONE,FARTWO"}})));
+                                 {"ale", "FARONE,FARTWO"}, {"mark_processed", "true"}})));
         if (standing) {
             JsonValue prep = parsed(call(*s->core, {{"cmd", "standing_prepare"}, {"mode", "routing"}, {"service", "mars"}}));
             CHECK(flag(prep, "ok"));
@@ -1139,6 +1139,8 @@ static void refused_cancel_stops(const fs::path& base) {
         r.fails();
         r.pump_a_while();
         CHECK(str(r.row(), "state") == "due" && str(r.row(), "out_id") == r.one);
+        // The rule marks the received message processed: a due row keeps that.
+        CHECK(flag(r.row(), "processed"));
         std::string err;
         CHECK(r.s->core->requeue(r.one, &err));
         CHECK(wait_for([&] { return r.s->state(r.one) == "written"; }, 5000));
@@ -1148,6 +1150,95 @@ static void refused_cancel_stops(const fs::path& base) {
         r.pump_a_while();
         CHECK(r.out_to("FARTWO").empty() && r.f.count_reqs() == 2);
         CHECK(str(r.row(), "state") == "queued" && str(r.row(), "out_id") == r.one && num(r.row(), "ale_pos") == 0);
+        CHECK(flag(r.row(), "processed"));
+    }
+}
+
+// A copy under the standing routing grant gets no ack (Core::no_ack): marked, it
+// is not written again by itself. The control, not cancelled, is.
+static void refused_cancel_no_ack(const fs::path& base) {
+    for (const bool cancel : {false, true}) {
+        RoutedCopy r(base, cancel ? "A1" : "A0", true, 1);
+        CHECK(wait_for([&] { return r.f.count_reqs() == 1; }, 5000));
+        if (cancel) r.refused_cancel();
+        CHECK(r.f.answer_one(true));
+        if (!cancel) {
+            CHECK(wait_for([&] { return r.f.count_reqs() == 2; }, 10000));
+            continue;
+        }
+        CHECK(wait_for([&] { return r.s->state(r.one) == "unacked" || r.f.count_reqs() > 1; }, 10000));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        CHECK(r.s->state(r.one) == "unacked" && r.f.count_reqs() == 1);
+        // A late ack is still recorded.
+        r.ack();
+        CHECK(wait_for([&] { return r.s->state(r.one) == "acked"; }, 5000));
+    }
+}
+
+// An unacked copy goes again when its station is heard (Core::heard): marked, it
+// does not. The control, not cancelled, does.
+static void refused_cancel_heard(const fs::path& base) {
+    for (const bool cancel : {false, true}) {
+        RoutedCopy r(base, cancel ? "H1" : "H0", true, 1);
+        CHECK(wait_for([&] { return r.f.count_reqs() == 1; }, 5000));
+        if (cancel) r.refused_cancel();
+        // Each send is keyed and none is acked, until it stands unacked.
+        size_t sends = 0;
+        CHECK(wait_for([&] {
+            if (r.f.count_reqs() > sends && r.f.answer_one(true)) ++sends;
+            return r.s->state(r.one) == "unacked";
+        }, 30000));
+        const size_t before = r.f.count_reqs();
+        Frame x;
+        x.type = FrameType::Msg;
+        x.id = "FARONE-1";
+        x.src = "FARONE";
+        x.dst = "AAA";
+        x.prec = 'R';
+        x.body = "HEARD AGAIN";
+        CHECK(r.f.indicate("mars", 13, s5066::unidata_indication(0, 13, s5066::kBroadcastAddress,
+                                                                 s5066::kNonArqBroadcast, 0, 0, encode(x))));
+        CHECK(wait_for([&] { return r.s->core->get("FARONE-1").has_value(); }, 5000));
+        if (!cancel) {
+            CHECK(wait_for([&] { return r.f.count_reqs() > before; }, 10000));
+            continue;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        CHECK(r.s->state(r.one) == "unacked" && r.f.count_reqs() == before);
+    }
+}
+
+// The controller was not reached (unclaim_key, as the standing send's reply
+// does): the message stands written, and the standing grant offers it again.
+// Marked, it is not keyed. The control, not cancelled, is.
+static void refused_cancel_standing(const fs::path& base) {
+    for (const bool cancel : {false, true}) {
+        RoutedCopy r(base, cancel ? "K1" : "K0", true);
+        CHECK(wait_for([&] { return r.f.count_reqs() == 1; }, 5000));
+        if (cancel) r.refused_cancel();
+        sqlite3* db = nullptr;
+        CHECK(sqlite3_open((r.s->dir / "AAA.db").string().c_str(), &db) == SQLITE_OK);
+        sqlite3_busy_timeout(db, 5000);
+        const auto column = [&](const std::string& name) {
+            std::string v;
+            const std::string sql = "SELECT " + name + " FROM messages WHERE id = '" + r.one + "'";
+            CHECK(sqlite3_exec(db, sql.c_str(), [](void* p, int, char** x, char**) {
+                      *static_cast<std::string*>(p) = x[0] ? x[0] : "";
+                      return 0;
+                  }, &v, nullptr) == SQLITE_OK);
+            return v;
+        };
+        KeyItem it;
+        it.msg_id = r.one;
+        it.burst = column("burst");
+        r.s->core->unclaim_key(it);
+        if (!cancel) {
+            CHECK(wait_for([&] { return column("key_asked") == "1" || r.s->state(r.one) != "written"; }, 10000));
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+            CHECK(column("key_asked") == "0" && r.s->state(r.one) == "written");
+        }
+        sqlite3_close(db);
     }
 }
 
@@ -3139,6 +3230,9 @@ int main() {
     }
 
     refused_cancel_stops(base);
+    refused_cancel_no_ack(base);
+    refused_cancel_heard(base);
+    refused_cancel_standing(base);
 
     fs::remove_all(base);
     return check::report("test_sis_controller");

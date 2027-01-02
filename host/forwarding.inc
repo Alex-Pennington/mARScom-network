@@ -433,7 +433,7 @@ void Engine::pump() {
     // Routed traffic whose time has come and whose gate is open.
     std::vector<Routed> due;
     {
-        Stmt s(db_, "SELECT msg_id, rule, due, ale_pos, out_id FROM bbs_routed WHERE state = 'due' AND due <= ?"
+        Stmt s(db_, "SELECT msg_id, rule, due, ale_pos, out_id, processed FROM bbs_routed WHERE state = 'due' AND due <= ?"
                     " ORDER BY due, rowid");
         s.bind(1, clock_());
         while (s.step()) {
@@ -443,6 +443,7 @@ void Engine::pump() {
             r.due = s.i64(2);
             r.ale_pos = static_cast<int>(s.i64(3));
             r.out_id = s.text(4);
+            r.processed = s.i64(5) != 0;  // save() writes it back
             r.state = "due";
             due.push_back(r);
         }
