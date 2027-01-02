@@ -2648,8 +2648,16 @@ int main() {
         CHECK(s.state(id) == "written");
         // The operator reads plain words and no path (mARScom-web#67).
         const std::string said = "no station controller answers for the amateur service: ";
-        CHECK(wait_for([&] { return has(s.events_text(), said + "your messages in it are not sent until one does"); }, 5000));
-        CHECK(wait_for([&] { return has(s.events_text(), "service: nothing automatic is sent in it until one does"); }, 5000));
+        // A limit of their own: wait_for gives an hour, and a text that never comes
+        // must fail the run soon, with its words.
+        auto said_soon = [&](const std::string& text) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            while (!has(s.events_text(), text) && std::chrono::steady_clock::now() < until)
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            return has(s.events_text(), text);
+        };
+        CHECK(said_soon(said + "your messages in it are not sent until one does"));
+        CHECK(said_soon("service: nothing automatic is sent in it until one does"));
         CHECK(!has(s.events_text(), empty.string()));
         SisSend send;
         send.service = "amateur";
