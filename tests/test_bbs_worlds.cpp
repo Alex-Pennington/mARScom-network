@@ -290,12 +290,19 @@ int main() {
         const auto send = [&](const std::string& body) {
             CHECK(!c.submit("AAM499", 'R', body, &e, SendOpts::in("mars")).empty());
         };
-        send(traffic("UHQAAA", "AAR7ZZ", 6, "WHILE THE MODULE IS THERE"));
+        send(traffic("AAM499", "AAR7ZZ", 6, "WHILE THE MODULE IS THERE"));
         CHECK(wait_for([&] { return got(a, "WHILE THE MODULE IS THERE"); }));
         const std::string with_id = in_id(a, "WHILE THE MODULE IS THERE");
         CHECK(pump_until([&] { return logged(a, "BBS: answered AAR7ZZ (QSL " + with_id + ")"); }));
         send("AAM499-CM DE AAR7ZZ // VER // 1201Z K");
         CHECK(pump_until([&] { return logged(a, "BBS: answered AAR7ZZ (VER)"); }));
+
+        // The next message comes in while the module is there, and is not pumped
+        // yet. ACP as written cannot read this traffic: after the change it
+        // would be stored as garbled and never get as far as answer().
+        send(traffic("AAM499", "AAR7ZZ", 7, "AFTER THE MODULE IS GONE"));
+        CHECK(wait_for([&] { return got(a, "AFTER THE MODULE IS GONE"); }));
+        const std::string gone_id = in_id(a, "AFTER THE MODULE IS GONE");
 
         const auto read = [](const std::string& service) {
             std::ifstream in(test_services_source_dir() + "/" + service + ".json");
@@ -310,9 +317,6 @@ int main() {
             {{"amateur", test_amateur_key_policy(read("amateur"))}, {"mars", mars}}, nullptr));
 
         const size_t sent = out_to(a, "AAR7ZZ").size();
-        send(traffic("UHQBBB", "AAR7ZZ", 7, "AFTER THE MODULE IS GONE"));
-        CHECK(wait_for([&] { return got(a, "AFTER THE MODULE IS GONE"); }));
-        const std::string gone_id = in_id(a, "AFTER THE MODULE IS GONE");
         CHECK(pump_until([&] { return said("BBS: not answering AAR7ZZ (QSL " + gone_id + ")", "nonesuch"); }));
         send("AAM499-CM DE AAR7ZZ // VER // 1202Z K");
         CHECK(pump_until([&] { return said("BBS: not answering AAR7ZZ (VER)", "nonesuch"); }));
