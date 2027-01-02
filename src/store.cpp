@@ -999,9 +999,14 @@ std::vector<Store::PendingHandout> Store::pending_handouts() {
 }
 
 void Store::put_part_ask(const PartAsk& a) {
+    // An existing row is kept. An "unchecked" row takes the state and the station
+    // of a later check of its signature; a "dropped" row takes only the station.
     Stmt s(db_,
-           "INSERT OR IGNORE INTO part_asks(request_id, part, station, kind, tag, state, sent_id, asked, at)"
-           " VALUES(?,?,?,?,?,?,?,?,?)");
+           "INSERT INTO part_asks(request_id, part, station, kind, tag, state, sent_id, asked, at)"
+           " VALUES(?,?,?,?,?,?,?,?,?)"
+           " ON CONFLICT(request_id, part) DO UPDATE SET station = excluded.station,"
+           " state = CASE part_asks.state WHEN 'unchecked' THEN excluded.state ELSE part_asks.state END"
+           " WHERE part_asks.state IN ('unchecked', 'dropped')");
     s.bind(1, a.request_id)
         .bind(2, static_cast<int64_t>(a.part))
         .bind(3, a.station)
