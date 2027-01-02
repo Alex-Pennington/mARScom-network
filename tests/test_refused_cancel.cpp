@@ -1,8 +1,8 @@
 // A cancel refused because the transmitter has the message, on a message that the BBS
 // routed (mARScom-network#34; 391fcd1, 52a8bd1). Real core code; only the station
 // controller is faked, as in test_sis_controller.cpp, whose fake controller and station
-// this file repeats (one test does not include another). Every call is made up; no
-// frequency appears.
+// this file repeats (one test does not include another). Every call is made up; the
+// channel plan holds only made-up dial values, as in test_sis_controller.
 //
 // Wanted: when the operator's cancel was refused because the transmitter had the copy,
 // and that transmission then fails, NO new copy goes to the rule's next address. Shown
@@ -810,6 +810,10 @@ int main() {
         r.fails(one);
         r.restart();
         CHECK(r.s->state(one) == "failed");
+        // The state came through the restart: the row still points at the first copy, and the
+        // BBS's routing is still on, read from the restarted core.
+        CHECK(str(r.row(), "out_id") == one);
+        CHECK(flag(parsed(call(*r.s->core, {{"cmd", "bbs_get"}})), "routing"));
         r.pump_a_while();
         CHECK(r.out_to("FARTWO").empty());
         CHECK(r.out_to("FARTRI").empty());
