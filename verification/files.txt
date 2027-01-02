@@ -75,6 +75,7 @@ tests/test_send_payload_mode.cpp
 tests/test_services_s2.cpp
 tests/test_sis_controller.cpp
 tests/test_store_lock.cpp
+tests/test_third_station.cpp
 tests/test_tuner.cpp
 tools/stub_ale_scan.py
 tools/stub_channel.py
