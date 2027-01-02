@@ -278,6 +278,48 @@ int main() {
     CHECK(!c.submit("AAM499", 'R', traffic("UHWCCC", "AAR7ZZ", 4, "STILL GOES WEST"), &e, SendOpts::in("mars")).empty());
     CHECK(pump_until([&] { return got(b, "STILL GOES WEST"); }));
 
+    // ---- a missing service module: no automatic receipt, no machine answer --
+    // Index docs/service-modules.md 2.7. First with the module, which shows that
+    // this traffic and this command are answered; then without it.
+    {
+        const auto said = [&](const std::string& start, const std::string& part) {
+            for (auto& ev : a.events(0, 5000))
+                if (ev.text.find(start) != std::string::npos && ev.text.find(part) != std::string::npos) return true;
+            return false;
+        };
+        const auto send = [&](const std::string& body) {
+            CHECK(!c.submit("AAM499", 'R', body, &e, SendOpts::in("mars")).empty());
+        };
+        send(traffic("UHQAAA", "AAR7ZZ", 6, "WHILE THE MODULE IS THERE"));
+        CHECK(wait_for([&] { return got(a, "WHILE THE MODULE IS THERE"); }));
+        const std::string with_id = in_id(a, "WHILE THE MODULE IS THERE");
+        CHECK(pump_until([&] { return logged(a, "BBS: answered AAR7ZZ (QSL " + with_id + ")"); }));
+        send("AAM499-CM DE AAR7ZZ // VER // 1201Z K");
+        CHECK(pump_until([&] { return logged(a, "BBS: answered AAR7ZZ (VER)"); }));
+
+        const auto read = [](const std::string& service) {
+            std::ifstream in(test_services_source_dir() + "/" + service + ".json");
+            return std::string(std::istreambuf_iterator<char>(in), {});
+        };
+        std::string mars = read("mars");
+        const std::string named = "\"module\": \"mars\"";
+        const auto p = mars.find(named);
+        CHECK(p != std::string::npos);
+        if (p != std::string::npos) mars.replace(p, named.size(), "\"module\": \"nonesuch\"");
+        a.set_services(Services::from_texts(
+            {{"amateur", test_amateur_key_policy(read("amateur"))}, {"mars", mars}}, nullptr));
+
+        const size_t sent = out_to(a, "AAR7ZZ").size();
+        send(traffic("UHQBBB", "AAR7ZZ", 7, "AFTER THE MODULE IS GONE"));
+        CHECK(wait_for([&] { return got(a, "AFTER THE MODULE IS GONE"); }));
+        const std::string gone_id = in_id(a, "AFTER THE MODULE IS GONE");
+        CHECK(pump_until([&] { return said("BBS: not answering AAR7ZZ (QSL " + gone_id + ")", "nonesuch"); }));
+        send("AAM499-CM DE AAR7ZZ // VER // 1202Z K");
+        CHECK(pump_until([&] { return said("BBS: not answering AAR7ZZ (VER)", "nonesuch"); }));
+        CHECK(!logged(a, "BBS: answered AAR7ZZ (QSL " + gone_id + ")"));
+        CHECK(out_to(a, "AAR7ZZ").size() == sent);
+    }
+
     a.stop();
     b.stop();
     c.stop();
