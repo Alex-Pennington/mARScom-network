@@ -10,6 +10,19 @@ bool Core::handed_down(const Message& m, std::string* error) {
     return true;
 }
 
+// The mark is a flag of the store, by the outgoing message's id. Ids are never
+// used again, so a mark that stays after its message is gone does nothing.
+bool Core::stop_marked(const std::string& id) { return store_.flag("stop_asked:" + id); }
+
+void Core::set_stop_mark(const std::string& id, bool v) {
+    if (v || stop_marked(id)) store_.set_flag("stop_asked:" + id, v);
+}
+
+bool Core::stop_asked(const std::string& id) {
+    std::lock_guard<std::mutex> g(mu_);
+    return stop_marked(id);
+}
+
 int Core::cancel_wait_s() const {
     if (cancel_wait_s_ >= 0) return cancel_wait_s_;
     if (!sis_link()) return 300;
@@ -43,6 +56,10 @@ bool Core::cancel(const std::string& id, std::string* error, const std::string& 
         if (at != handed_at_.end() &&
             std::chrono::steady_clock::now() - at->second < std::chrono::seconds(cancel_wait_s())) {
             log(id, "cancel by " + by + " not done: it was already handed to the station controller");
+            // The operator's stop is kept though the cancel is refused: the
+            // refusal returns false and does not roll the turn back, so g
+            // commits the mark as it goes. The BBS's own cancel leaves none.
+            if (by == "the operator") set_stop_mark(id, true);
             return refuse(error, id + " is already with the transmitter and can be on the air. Wait for its result. "
                                       "If no result comes in " +
                                       std::to_string((cancel_wait_s() + 59) / 60) + " minutes, cancel it again.");
@@ -127,6 +144,7 @@ bool Core::release(const std::string& id, std::string* error) {
     wake_loopback_locked();
     // The operator's own from here: no standing grant keys it, only a y.
     store_.set_key_mode(id, "");
+    set_stop_mark(id, false);
     // Its y answered n puts it back on hold.
     y_undo_[id] = YUndo{};
     y_undo_[id].held = true;
@@ -179,6 +197,7 @@ bool Core::requeue(const std::string& id, std::string* error) {
     wake_loopback_locked();
     // The operator's own from here: no standing grant keys it, only a y.
     store_.set_key_mode(id, "");
+    set_stop_mark(id, false);
     key_retry_.erase(id);
     // Taken from held: its y answered n puts it back on hold.
     y_undo_.erase(id);

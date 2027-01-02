@@ -142,6 +142,7 @@ bool Core::claim_key(const KeyItem& it, std::string* error, const std::function<
         if (error) *error = "the controller already has " + it.burst;
         return false;
     }
+    set_stop_mark(it.msg_id, false);  // his y orders it again
     try {
         g.commit();
     } catch (const std::exception& e) {

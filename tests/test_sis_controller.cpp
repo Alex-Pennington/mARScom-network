@@ -932,6 +932,225 @@ static void capture_admission(const fs::path& base) {
     f.stop();
 }
 
+// ---------------------------------------------------------------- a refused cancel stops the routing
+
+// A station whose BBS routes UHW traffic to two ALE addresses in turn, with one
+// such message heard and its copy to the first address made. The controller
+// keeps each request until the test answers it.
+struct RoutedCopy {
+    fs::path base, dir;
+    FakeController f;
+    std::unique_ptr<Station> s;
+    bbs::Engine* engine = nullptr;
+    std::string one;  // the copy to the first address
+
+    RoutedCopy(const fs::path& b, const std::string& name, bool standing, int ack_timeout_s = 600)
+        : base(b), dir(b / name) {
+        std::cout << "  case " << name << std::endl;
+        f.dir = base;
+        f.mode = "hold";
+        f.start({"mars", "amateur"});
+        s = std::make_unique<Station>(
+            dir, base,
+            [](SisLinkConfig& c) {
+                c.ttl_seconds = 600;
+                c.answer_grace_s = 270;
+                c.settle_wait_s = 270;
+                c.settle_retry_ms = 60000;
+            },
+            ack_timeout_s);
+        CHECK(wait_for([&] { return s->link->bound("mars", false) && s->link->bound("mars", true); }, 5000));
+        engine = &bbs::engine(*s->core);
+        CHECK(ok(call(*s->core, {{"cmd", "bbs_set"}, {"machine_mode", "true"}, {"routing", "true"},
+                                 {"accept", "all"}, {"ack_delay_ms", "0"}})));
+        CHECK(ok(call(*s->core, {{"cmd", "route_set"}, {"service", "mars"}, {"match", "UHW"}, {"route", "ALE WEST"},
+                                 {"ale", "FARONE,FARTWO"}})));
+        if (standing) {
+            JsonValue prep = parsed(call(*s->core, {{"cmd", "standing_prepare"}, {"mode", "routing"}, {"service", "mars"}}));
+            CHECK(flag(prep, "ok"));
+            s->now = s->now + 2;
+            CHECK(flag(parsed(call(*s->core, {{"cmd", "key_confirm"}, {"prepare_id", str(prep, "prepare_id")},
+                                              {"confirm", "Y"}})), "on"));
+        }
+        CHECK(f.indicate("mars", 13, s5066::unidata_indication(
+                                         0, 13, s5066::kBroadcastAddress, s5066::kNonArqBroadcast, 0, 0,
+                                         "VZCZC\r\nRR UHWTST DE FARSRC #0041 3291200\r\nBT\r\nUNCLAS\r\n"
+                                         "ROUTED, THEN STOPPED\r\nBT\r\nNNNN\r\n")));
+        CHECK(pump_until([&] {
+            auto o = out_to("FARONE");
+            if (!o.empty()) one = o[0].id;
+            return !one.empty();
+        }));
+        // Made is not yet written: a y before that is refused.
+        CHECK(wait_for([&] { return s->state(one) == "written"; }, 10000));
+    }
+    ~RoutedCopy() {
+        s.reset();
+        f.stop();
+    }
+    std::vector<Message> out_to(const std::string& dst) {
+        std::vector<Message> o;
+        for (auto& m : s->core->list(1000))
+            if (m.direction == "out" && m.dst == dst) o.push_back(m);
+        return o;
+    }
+    JsonValue row() {
+        JsonValue r = parsed(call(*s->core, {{"cmd", "route_list"}}));
+        const JsonValue* rows = r.get("routed");
+        return rows && rows->is_array() && !rows->arr.empty() ? rows->arr[0] : JsonValue();
+    }
+    bool pump_until(const std::function<bool()>& cond, int ms = 5000) {
+        return wait_for([&] {
+            engine->pump();
+            return cond();
+        }, ms);
+    }
+    void pump_a_while() {
+        for (int i = 0; i < 20; ++i) {
+            engine->pump();
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+    // The operator's y on the copy, and the operator's cancel while the controller has it.
+    void y() {
+        const size_t n = f.count_reqs();
+        CHECK(flag(s->y(one), "asked"));
+        CHECK(wait_for([&] { return f.count_reqs() == n + 1; }, 5000));
+    }
+    void refused_cancel(const std::string& by = "the operator") {
+        std::string why;
+        CHECK(!s->core->cancel(one, &why, by) && s->state(one) == "written");
+        CHECK(has(why, "is already with the transmitter and can be on the air"));
+    }
+    // The first address's ack frame for the copy.
+    void ack() {
+        Frame x;
+        x.type = FrameType::Ack;
+        x.id = one;
+        x.src = "FARONE";
+        x.dst = "AAA";
+        x.prec = 'R';
+        CHECK(f.indicate("mars", 13, s5066::unidata_indication(0, 13, s5066::kBroadcastAddress,
+                                                               s5066::kNonArqBroadcast, 0, 0, encode(x))));
+    }
+    void fails() {
+        CHECK(f.answer_one(false));
+        CHECK(wait_for([&] { return s->state(one) == "failed"; }, 5000));
+    }
+    // Rows of the stop mark in the store, read on a connection of its own.
+    int marks(const std::string& where = "value = 1") {
+        sqlite3* db = nullptr;
+        CHECK(sqlite3_open((s->dir / "AAA.db").string().c_str(), &db) == SQLITE_OK);
+        sqlite3_busy_timeout(db, 5000);
+        int n = -1;
+        const std::string sql = "SELECT count(*) FROM meta WHERE key LIKE 'flag:stop_asked:%' AND " + where;
+        CHECK(sqlite3_exec(db, sql.c_str(), [](void* p, int, char** v, char**) {
+                  *static_cast<int*>(p) = std::atoi(v[0]);
+                  return 0;
+              }, &n, nullptr) == SQLITE_OK);
+        sqlite3_close(db);
+        return n;
+    }
+};
+
+static void refused_cancel_stops(const fs::path& base) {
+    // ---- no operator cancel: the next address is called. The BBS's own cancel,
+    //      refused the same way, leaves no mark, and an ordinary requeue writes none.
+    {
+        RoutedCopy r(base, "N0", false);
+        r.y();
+        r.refused_cancel("the BBS, calling the rule's next ALE address");
+        CHECK(r.marks("1") == 0);
+        r.fails();
+        CHECK(r.pump_until([&] { return r.out_to("FARTWO").size() == 1; }));
+        std::string err;
+        CHECK(r.s->core->requeue(r.one, &err));
+        CHECK(r.marks("1") == 0);
+    }
+
+    // ---- refused cancel: the mark is committed. The operator's requeue ends it,
+    //      and when the copy fails again the next address is called.
+    {
+        RoutedCopy r(base, "N1", false);
+        r.y();
+        r.refused_cancel();
+        CHECK(r.marks() == 1);
+        r.fails();
+        r.pump_a_while();
+        CHECK(r.out_to("FARTWO").empty());
+        std::string err;
+        CHECK(r.s->core->requeue(r.one, &err));
+        CHECK(r.marks() == 0);
+        CHECK(wait_for([&] { return r.s->state(r.one) == "written"; }, 5000));
+        r.y();
+        r.fails();
+        CHECK(r.pump_until([&] { return r.out_to("FARTWO").size() == 1; }));
+    }
+
+    // ---- refused cancel, and the message then goes out well: the record is what it
+    //      is with no cancel (acknowledged, acknowledged late, receipted by the next
+    //      hop), and nothing new goes to any address. Green before the repair too.
+    for (const std::string how : {"ack", "late", "receipt"}) {
+        std::string seen[2];
+        for (const bool cancel : {false, true}) {
+            RoutedCopy r(base, "E" + how + (cancel ? "1" : "0"), false, how == "late" ? 1 : 600);
+            r.y();
+            if (cancel) r.refused_cancel();
+            CHECK(r.f.answer_one(true));
+            if (how == "late") {
+                // No ack in time: the core writes it again for a y, or (the mark, second
+                // commit) leaves it unacked. The BBS is not pumped before the ack comes.
+                CHECK(wait_for([&] { return has(r.s->events_text(), "sent, waiting for ack"); }, 5000));
+                CHECK(wait_for([&] { return r.s->state(r.one) != "sent"; }, 10000));
+            } else {
+                CHECK(wait_for([&] { return r.s->state(r.one) == "sent"; }, 5000));
+            }
+            if (how == "receipt") {
+                // The receipt's row as the core keeps a match (test_receipt_back has the matching).
+                sqlite3* db = nullptr;
+                CHECK(sqlite3_open((r.s->dir / "AAA.db").string().c_str(), &db) == SQLITE_OK);
+                sqlite3_busy_timeout(db, 5000);
+                const std::string sql = "INSERT INTO out_receipts (out_id, receipt_msg_id, by, at) VALUES ('" + r.one +
+                                        "', 'CHAT-TESTRCPT', 'FARONE', 1)";
+                CHECK(sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+                sqlite3_close(db);
+            } else {
+                r.ack();
+                CHECK(wait_for([&] { return r.s->state(r.one) == "acked"; }, 5000));
+            }
+            r.pump_a_while();
+            CHECK(r.out_to("FARTWO").empty() && r.out_to("FARONE").size() == 1 && r.f.count_reqs() == 1);
+            const JsonValue view = parsed(call(*r.s->core, {{"cmd", "get"}, {"id", r.one}}));
+            const JsonValue* rows = view.get("messages");
+            CHECK(rows && rows->is_array() && rows->arr.size() == 1);
+            seen[cancel] = r.s->state(r.one) + " / " +
+                           (rows && !rows->arr.empty() ? str(rows->arr[0], "delivery_state") : "") + " / " +
+                           str(r.row(), "state") + " / " + str(r.row(), "why");
+        }
+        CHECK(seen[0] == seen[1]);
+        std::cout << "  " << how << ": no cancel [" << seen[0] << "], refused cancel [" << seen[1] << "]\n";
+    }
+
+    // ---- a row due again (the gate shut) whose copy is marked is not sent
+    {
+        RoutedCopy r(base, "N3", false);
+        r.y();
+        CHECK(ok(call(*r.s->core, {{"cmd", "bbs_set"}, {"routing", "false"}})));
+        r.fails();
+        r.pump_a_while();
+        CHECK(str(r.row(), "state") == "due" && str(r.row(), "out_id") == r.one);
+        std::string err;
+        CHECK(r.s->core->requeue(r.one, &err));
+        CHECK(wait_for([&] { return r.s->state(r.one) == "written"; }, 5000));
+        r.y();
+        r.refused_cancel();
+        CHECK(ok(call(*r.s->core, {{"cmd", "bbs_set"}, {"routing", "true"}})));
+        r.pump_a_while();
+        CHECK(r.out_to("FARTWO").empty() && r.f.count_reqs() == 2);
+        CHECK(str(r.row(), "state") == "queued" && str(r.row(), "out_id") == r.one && num(r.row(), "ale_pos") == 0);
+    }
+}
+
 int main() {
     // A short directory: a Unix socket path holds at most 107 bytes.
     const fs::path base = fs::temp_directory_path() / ("sis" + std::to_string(::getpid()));
@@ -2918,6 +3137,8 @@ int main() {
         CHECK(!s.link->submit(send, &why));
         CHECK(why == "no station controller answers for the SHOWN service: nothing automatic is sent in it");
     }
+
+    refused_cancel_stops(base);
 
     fs::remove_all(base);
     return check::report("test_sis_controller");
