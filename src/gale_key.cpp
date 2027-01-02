@@ -1834,6 +1834,8 @@ void GaleKey::take_radio(const GaleKeyReply& r) {
     const auto* keyer = r.answered && r.ok ? member(r.body, "keyer") : nullptr;
     ctl_.keyer = keyer ? text_of(*keyer, "state") : std::string();
     if (ctl_.keyer != "answering" && ctl_.keyer != "not answering" && ctl_.keyer != "not known") ctl_.keyer.clear();
+    const auto* none = r.answered && r.ok ? member(r.body, "no_radio") : nullptr;
+    ctl_.no_radio = none && none->type == JsonValue::Type::Bool && none->b;
     radio_ = rr;
     if (got) {
         ctl_.answered = true;

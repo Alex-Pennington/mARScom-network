@@ -125,6 +125,7 @@ struct ControllerStatus {
     // gale-key's own state (status.keyer): "answering", "not answering" or "not known"; "" when the last read gave
     // none (no answer, a station with no gale-key, or an older controller).
     std::string keyer;
+    bool no_radio = false;  // the controller's status says radio = none: no transmitter
     std::vector<ControllerRadio> radios;
     bool grants_known = false;
     ControllerGrants grants;
