@@ -125,6 +125,7 @@ struct ControllerStatus {
     // gale-key's own state (status.keyer): "answering", "not answering" or "not known"; "" when the last read gave
     // none (no answer, a station with no gale-key, or an older controller).
     std::string keyer;
+    bool no_radio = false;  // the controller's status says radio = none: no transmitter
     std::vector<ControllerRadio> radios;
     bool grants_known = false;
     ControllerGrants grants;
@@ -391,6 +392,7 @@ public:
         // emcon_period() when the question began. A step's or an ALE call's is
         // set by the caller, before it looks at EMCON and asks the controller.
         uint64_t emcon = 0;
+        bool answered = false;  // its y is in, and waits (answer)
     };
 
     // What the kiosk is given for its y dialog.
@@ -413,6 +415,29 @@ public:
     // step: true takes only a step's token (step_confirm), false only an air or
     // standing one (key_confirm); any other kind is refused and stays held.
     bool take(const std::string& prepare_id, Held& out, std::string* error, bool step = false);
+    // key_confirm's y, which may have to wait for the message store: the same
+    // checks as take, but the token stays held, so EMCON, n, a newer prepare,
+    // its expiry and a cancel or hold of its message (NoKey) still void it. A
+    // second answer is refused.
+    bool answer(const std::string& prepare_id, Held& out, std::string* error);
+    // An answered token that is still good; false with *error once it is void.
+    // use: it is taken now, and keys.
+    bool answered(const std::string& prepare_id, bool use, std::string* error);
+    // A cancel or hold of msg_id: while one lives, no y keys a burst of it. A y
+    // already in (answered) is dropped at once, with no undo, and one that comes
+    // meanwhile is refused. Takes only this object's lock, so it is made before
+    // the core waits for its store.
+    class NoKey {
+    public:
+        NoKey(GaleKey& k, std::string msg_id);
+        ~NoKey();
+        NoKey(const NoKey&) = delete;
+        NoKey& operator=(const NoKey&) = delete;
+
+    private:
+        GaleKey& k_;
+        const std::string id_;
+    };
     // Drops a held token, never a step's (step_cancel drops those) nor an ALE
     // call's (ale_call_cancel). False when there was none (unknown, spent or
     // expired). unanswered: the operator's n (key_cancel), told as below; false
@@ -647,7 +672,7 @@ public:
     // table's automatic_modes, and the service worked (set by the core).
     // The name a note or an error gives a service (the core's shown_service).
     // Set before use; unset, the id as it is.
-    void set_shown(std::function<std::string(const std::string&)> f) { shown_ = std::move(f); }
+    void set_shown(std::function<std::string(const std::string&)> f);
     void set_standing_check(std::function<std::string(const std::string&, const std::string&)> f) {
         allow_standing_ = std::move(f);
     }
@@ -676,10 +701,12 @@ private:
     std::string wav_path(const std::string& burst) const;
     std::string new_id(const char* prefix = "KP-");
     // take, for the kinds `want` names: "step", "ale_call", or "" for air and standing.
-    bool take_kind(const std::string& prepare_id, const std::string& want, Held& out, std::string* error);
+    bool take_kind(const std::string& prepare_id, const std::string& want, Held& out, std::string* error,
+                   bool keep = false);
     void drop_expired();  // caller holds mu_
-    // An air token dropped without its y (caller holds mu_): kept for tell_gone.
+    // An air token dropped without a key (caller holds mu_): kept for tell_gone.
     void gone(const Held& h, const char* why);
+    std::multiset<std::string> no_key_;  // msg ids of the NoKey alive; guarded by mu_
     // Tells unanswered_ of every token gone; takes mu_, so never call it holding mu_.
     void tell_gone();
     // Runs tell_gone when it goes: declared before a method's lock, it runs after the lock is released.
@@ -703,6 +730,10 @@ private:
                             const uint64_t* period);
     // True while the controller's status.linked says ARQ for service's link to `to`.
     bool linked_arq(const std::string& service, const std::string& to);
+    // True when service has a link to a station that is not `to`, or the
+    // controller does not say. Asked only of a controller that did not repeat
+    // the recipient: it would send the message to the linked station.
+    bool linked_elsewhere(const std::string& service, const std::string& to);
     // late: the answer of a request that had ended unanswered. It settles that
     // frame, waiting on status or already settled, and no other.
     void on_sis(const std::string& burst, const std::string& msg_id, const std::string& sha256, SisOutcome outcome,

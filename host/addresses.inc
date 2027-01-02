@@ -10,7 +10,8 @@ bool Ops::book_put(BookEntry e, std::string* error) {
     e.ri = book_key(e.ri);
     e.ale = book_key(e.ale);
     for (auto& m : e.members) m = book_key(m);
-    if (e.source.empty()) e.source = "local";
+    const bool unsourced = e.source.empty();  // an operator's save, not an import
+    if (unsourced) e.source = "local";
     for (auto& c : e.world) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (e.world.empty()) return fail("service: give the entry's service; none is never read as any service");
     if (!service_known(e.world)) return fail("service: " + no_table(e.world));
@@ -44,6 +45,13 @@ bool Ops::book_put(BookEntry e, std::string* error) {
     if (!e.ale.empty() && (e.ale.size() > 15 || !chars_ok(e.ale, "@?")))
         return fail("ale: up to 15 letters, digits, @ or ?");
     std::lock_guard<std::recursive_mutex> g(mu_);
+    // A save with no change is not the operator's entry: it keeps its source.
+    if (unsourced) {
+        const auto old = book_get(e.name);
+        if (old && std::tie(e.kind, e.call, e.ri, e.ale, e.members, e.note, e.world) ==
+                       std::tie(old->kind, old->call, old->ri, old->ale, old->members, old->note, old->world))
+            e.source = old->source;
+    }
     Stmt(db_, "INSERT OR REPLACE INTO book (name, kind, call, ri, ale, members, note, source, world) "
               "VALUES(?,?,?,?,?,?,?,?,?)")
         .bind(1, e.name)
@@ -198,6 +206,8 @@ Resolved Ops::resolve(const std::string& name_or_list) {
         auto e = book_find(n);
         if (!e) {
             if (std::find(r.unknown.begin(), r.unknown.end(), n) == r.unknown.end()) r.unknown.push_back(n);
+            // Inside a collective it goes as written; ALL is the broadcast.
+            if (!path.empty() && n != "ALL" && !compose::own_call(n)) r.unusable.emplace_back(n, path.back());
             return;
         }
         if (e->kind == "station") {

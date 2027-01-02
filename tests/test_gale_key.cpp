@@ -91,6 +91,7 @@ struct FakeController {
     std::mutex mu;
     std::vector<JsonValue> got;              // every request, in order
     std::string reported_grants;            // explicit status fixture when set
+    bool no_radio = false;                  // status says radio = none
     std::set<std::string> live, grants;      // tokens not yet spent; standing grants
     std::vector<std::string> issued;         // every token given out
     std::vector<std::thread> keys;           // keys still running
@@ -250,7 +251,7 @@ struct FakeController {
             if (reported_grants.empty()) gs = "{" + gs + "}";
             else gs = reported_grants;
             return R"({"ok":true,)" + r + R"(,"key_cap":{"per_hour":6,"used":7,"resets_at":1797003660},"ready":true,"keyed":false,"ptt":"rts","grants":)" + gs +
-                   R"(,"why_not":["channel P1 is 13.579 MHz"],"keyer":{"state":"answering","ready":true,"why_not":[]},"waiting":[{"send":"K-9","service":"mars","channel":"P1","priority":60,"why":"waiting for the slot on 13.579 MHz"}],"dial_hz":13579246})";
+                   (no_radio ? R"(,"no_radio":true)" : "") + R"(,"why_not":["channel P1 is 13.579 MHz"],"keyer":{"state":"answering","ready":true,"why_not":[]},"waiting":[{"send":"K-9","service":"mars","channel":"P1","priority":60,"why":"waiting for the slot on 13.579 MHz"}],"dial_hz":13579246})";
         }
         return R"({"ok":false,"reason":"unknown cmd"})";
     }
@@ -406,6 +407,31 @@ static bool no_frequency_in(const std::string& text) {
 }
 static bool has(const std::string& s, const std::string& p) { return s.find(p) != std::string::npos; }
 
+// A message's log lines that contain `part`.
+static std::vector<std::string> lines_of(Core& core, const std::string& msg_id, const std::string& part) {
+    std::vector<std::string> out;
+    for (auto& e : core.events(0, 100000))
+        if (e.msg_id == msg_id && has(e.text, part)) out.push_back(e.text);
+    return out;
+}
+
+// Another connection holds the store's write lock until release().
+struct StoreLock {
+    sqlite3* db = nullptr;
+    explicit StoreLock(const fs::path& path) {
+        CHECK(sqlite3_open(path.c_str(), &db) == SQLITE_OK);
+        sqlite3_busy_timeout(db, 60000);
+        CHECK(sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+    }
+    void release() {
+        if (!db) return;
+        sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr);
+        sqlite3_close(db);
+        db = nullptr;
+    }
+    ~StoreLock() { release(); }
+};
+
 int main() {
     const fs::path base = fs::temp_directory_path() / ("pna-galekey-" + std::to_string(::getpid()));
     fs::remove_all(base);
@@ -460,6 +486,252 @@ int main() {
         {
             std::lock_guard<std::mutex> g(f.mu);
             CHECK(f.grants.empty() && f.revoke_not_up == 0);
+        }
+        f.stop();
+    }
+
+    // ---- a y waits a short time for the message store (mARScom-network #34) ----
+    {
+        FakeController f;
+        f.sock = sock;
+        Station s(base / "busy-y", "NCS-B", sock, nullptr, 10000);
+        f.outbox = s.gc.outbox_dir;
+        f.start();
+        s.set_channel(f, "P1");
+        const fs::path db = s.dir / "NCS-B.db";
+        auto nap = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+        auto prepare = [&](const std::string& msg) {
+            const std::string id = str(parsed(call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", msg}})), "prepare_id");
+            CHECK(!id.empty());
+            s.now = s.now + 2;
+            return id;
+        };
+        auto yes = [&](const std::string& id) {
+            return call(*s.core, {{"cmd", "key_confirm"}, {"prepare_id", id}, {"confirm", "Y"}});
+        };
+        auto error_of = [&](const std::string& rep) { return str(parsed(rep), "error"); };
+        int keys = 0;
+        // The log lines of a message that say its y waited.
+        auto count_lines = [&](const std::string& msg) { return lines_of(*s.core, msg, "for the message store").size(); };
+        // The line is stored once the store takes it, which the y did not wait for.
+        auto waited_line = [&](const std::string& msg, const std::string& end) {
+            wait_for([&] { return count_lines(msg) != 0; }, 5000);
+            const auto v = lines_of(*s.core, msg, "for the message store");
+            if (v.size() != 1 || v[0].rfind("the y waited ", 0) != 0 || !has(v[0], " ms for the message store: " + end))
+                return false;
+            const long ms = std::stol(v[0].substr(13));
+            return ms >= 100 && ms < 2500;
+        };
+
+        // Another connection holds the store for a moment: keyed, one time.
+        {
+            const std::string m = s.written("FARSTN", "STORE BUSY FOR A MOMENT");
+            const std::string id = prepare(m);
+            StoreLock lock(db);
+            std::thread t([&] {
+                nap(300);
+                lock.release();
+            });
+            const size_t at = count_lines(m);
+            const std::string rep = yes(id);
+            t.join();
+            if (!ok(rep)) std::cout << "y, store held: " << rep << "\n";
+            CHECK(ok(rep) && f.count("key") == ++keys);
+            CHECK(at == 0 && waited_line(m, "then handed to the controller to key"));
+        }
+        // A y that does not wait writes no such line.
+        {
+            const std::string m = s.written("FARSTN", "STORE FREE");
+            CHECK(ok(yes(prepare(m))) && f.count("key") == ++keys);
+            CHECK(count_lines(m) == 0);
+        }
+        // Another thread holds the station book for a moment: the same.
+        {
+            const std::string m = s.written("FARSTN", "BOOK BUSY FOR A MOMENT");
+            const std::string id = prepare(m);
+            std::atomic<bool> held{false};
+            std::thread t([&] {
+                auto book = s.core->ops()->try_hold();
+                while (!book.owns_lock()) {
+                    nap(5);
+                    book = s.core->ops()->try_hold();
+                }
+                held = true;
+                nap(300);
+            });
+            CHECK(wait_for([&] { return held.load(); }, 5000));
+            const std::string rep = yes(id);
+            t.join();
+            if (!ok(rep)) std::cout << "y, book held: " << rep << "\n";
+            CHECK(ok(rep) && f.count("key") == ++keys);
+        }
+
+        // While a y waits: `during` runs with the store still held, then the
+        // store is let go. The y's reply.
+        auto waiting_y = [&](const std::string& msg, const std::function<void(const std::string&)>& during) {
+            const std::string id = prepare(msg);
+            StoreLock lock(db);
+            std::string rep;
+            std::thread t([&] { rep = yes(id); });
+            nap(200);
+            during(id);
+            lock.release();
+            t.join();
+            return rep;
+        };
+        auto nothing_keyed = [&](const std::string& rep, const std::string& msg) {
+            return !ok(rep) && f.count("key") == keys && s.state(msg) == "written";
+        };
+        const std::string m = s.written("FARSTN", "WAITS AND IS VOIDED");
+
+        // EMCON: ordered and read at once while the y waits; the y keys nothing,
+        // also after a release.
+        std::string rep = waiting_y(m, [&](const std::string&) {
+            const auto t0 = std::chrono::steady_clock::now();
+            s.core->emcon_on();
+            CHECK(s.core->emcon() && s.core->status().station == "NCS-B");
+            CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
+        });
+        CHECK(nothing_keyed(rep, m) && has(error_of(rep), "EMCON was switched on after this question"));
+        release_emcon(*s.core);
+
+        // The operator's n, from another screen.
+        rep = waiting_y(m, [&](const std::string& id) {
+            CHECK(flag(parsed(call(*s.core, {{"cmd", "key_cancel"}, {"prepare_id", id}})), "dropped"));
+        });
+        CHECK(nothing_keyed(rep, m) && has(error_of(rep), "cancelled"));
+
+        // A newer question for the same burst.
+        std::string newer;
+        rep = waiting_y(m, [&](const std::string&) { newer = prepare(m); });
+        CHECK(nothing_keyed(rep, m) && has(error_of(rep), "no such y dialog held"));
+        CHECK(ok(call(*s.core, {{"cmd", "key_cancel"}, {"prepare_id", newer}})));
+
+        // The question's time ends.
+        rep = waiting_y(m, [&](const std::string&) { s.now = s.now + 121; });
+        CHECK(nothing_keyed(rep, m) && has(error_of(rep), "expired"));
+
+        // Two y for one question: one key.
+        {
+            std::string other;
+            rep = waiting_y(m, [&](const std::string& id) {
+                std::thread t([&] { other = yes(id); });
+                t.join();
+            });
+            CHECK(!ok(other) && ok(rep));
+            CHECK(f.count("key") == ++keys);
+        }
+
+        // The store stays busy: refused after the wait, "not keyed" is left to
+        // the screen, which says it, and the message stays ready.
+        {
+            const std::string r = s.written("FARSTN", "BUSY TOO LONG");
+            const std::string id = prepare(r);
+            StoreLock lock(db);
+            const auto t0 = std::chrono::steady_clock::now();
+            rep = yes(id);
+            const auto took = std::chrono::steady_clock::now() - t0;
+            CHECK(nothing_keyed(rep, r) && error_of(rep) == "the message store is busy");
+            CHECK(took >= std::chrono::milliseconds(900) && took < std::chrono::milliseconds(2500));
+            lock.release();
+            CHECK(waited_line(r, "then not keyed"));
+            CHECK(ok(yes(prepare(r))) && f.count("key") == ++keys);
+        }
+        // A cancel or a hold of the message wins over its waiting y: the y is
+        // refused while the store is still busy, not when it gets free.
+        for (const bool hold : {false, true}) {
+            const std::string c = s.written("FARSTN", hold ? "HELD IN THE WAIT" : "CANCELLED IN THE WAIT");
+            const std::string id = prepare(c);
+            StoreLock lock(db);
+            std::string rep, why;
+            bool done = false;
+            std::thread y([&] { rep = yes(id); });
+            nap(200);
+            std::thread other([&] { done = hold ? s.core->hold(c, &why) : s.core->cancel(c, &why); });
+            y.join();  // the store is still locked
+            CHECK(!ok(rep) && has(error_of(rep), "no such y dialog held"));
+            lock.release();
+            other.join();
+            CHECK(f.count("key") == keys);
+            // A written message is not held (only queued traffic is): it stays ready for a new y.
+            CHECK(hold ? !done && s.state(c) == "written" : done && s.state(c) == "cancelled");
+            if (hold) CHECK(ok(yes(prepare(c))) && f.count("key") == ++keys);
+        }
+        // A question put and answered while the cancel still waits for the store.
+        {
+            const std::string c = s.written("FARSTN", "ASKED DURING THE CANCEL");
+            StoreLock lock(db);
+            std::string why;
+            bool done = false;
+            std::thread other([&] { done = s.core->cancel(c, &why); });
+            nap(200);
+            const std::string rep = yes(prepare(c));
+            CHECK(!ok(rep) && has(error_of(rep), "no such y dialog held"));
+            lock.release();
+            other.join();
+            CHECK(done && s.state(c) == "cancelled" && f.count("key") == keys);
+        }
+        // Many times, the store let go at a changing moment after both began:
+        // never both "ok" to the cancel and a key.
+        {
+            int both = 0;
+            for (int i = 0; i < 40; ++i) {
+                const std::string c = s.written("FARSTN", "CANCEL RACE " + std::to_string(i));
+                const std::string id = prepare(c);
+                const int before = f.count("key");
+                StoreLock lock(db);
+                std::string rep, why;
+                bool done = false;
+                std::thread y([&] { rep = yes(id); });
+                nap(i % 7 * 8);
+                std::thread other([&] { done = s.core->cancel(c, &why); });
+                nap(5 + i % 11 * 5);
+                lock.release();
+                y.join();
+                other.join();
+                both += done && f.count("key") != before;
+                CHECK(done && f.count("key") == before);
+            }
+            CHECK(both == 0);
+        }
+
+        // An order that comes inside the claim's turn, just before the y is
+        // taken, claims nothing. (EMCON's own entry takes the core's lock, so it
+        // cannot land here: this is its drop of the y dialogs.)
+        {
+            const std::string c = s.written("FARSTN", "ORDERED IN THE TURN");
+            std::string id = prepare(c);
+            s.core->set_before_take([&] { s.gk->drop_for_emcon(); });
+            std::string rep = yes(id);
+            CHECK(!ok(rep) && error_of(rep) == "EMCON was switched on after this question; ask again");
+            CHECK(f.count("key") == keys && s.state(c) == "written");
+            id = prepare(c);
+            s.core->set_before_take([&] { s.gk->cancel(id); });  // the operator's n
+            rep = yes(id);
+            CHECK(!ok(rep) && has(error_of(rep), "no such y dialog held"));
+            CHECK(f.count("key") == keys && s.state(c) == "written");
+            s.core->set_before_take({});
+        }
+
+        // An answered y that EMCON or its time ends in the wait: the undo of an
+        // n (a released message is held again), and the log says what was true.
+        for (const bool by_emcon : {true, false}) {
+            SendOpts o = SendOpts::in("mars");
+            o.held = true;
+            std::string err;
+            const std::string h = s.core->submit("FARSTN", 'R', by_emcon ? "RELEASED, EMCON" : "RELEASED, TOO LATE", &err, o);
+            CHECK(!h.empty() && s.core->release(h, &err));
+            CHECK(wait_for([&] { return s.state(h) == "written"; }, 10000));
+            const std::string rep = waiting_y(h, [&](const std::string&) {
+                if (by_emcon) s.core->emcon_on();
+                else s.now = s.now + 121;
+            });
+            CHECK(!ok(rep) && f.count("key") == keys);
+            CHECK(wait_for([&] { return s.state(h) == "held"; }, 10000));
+            const std::string why = by_emcon ? "EMCON ended the y before it keyed" : "the y's time ended before it keyed";
+            CHECK(lines_of(*s.core, h, "held again: " + why).size() == 1);
+            CHECK(lines_of(*s.core, h, "unanswered").empty());
+            if (by_emcon) release_emcon(*s.core);
         }
         f.stop();
     }
@@ -1448,7 +1720,8 @@ int main() {
         s.set_channel(f, "P1");
         auto answers = [&] {
             JsonValue v = parsed(call(*s.core, {{"cmd", "status"}}));
-            const JsonValue* n = sub(v, "keying").get("answers_written");
+            const JsonValue keying = sub(v, "keying");  // sub() returns a copy
+            const JsonValue* n = keying.get("answers_written");
             return n && n->type == JsonValue::Type::Number ? static_cast<int>(n->n) : -1;
         };
         auto grant = [&](const std::string& mode) {
@@ -1620,6 +1893,20 @@ int main() {
         CHECK(str(rc, "label") == "P1" && str(rc, "service") == "mars" && str(rc, "world") == "mars" &&
               str(rc, "since") == "2099-01-01T00:00:00Z" && str(rc, "source") == "controller");
         CHECK(!has(st, "5000"));
+        // A station with no transmitter: the status says no_radio, else it does not.
+        CHECK(!s.gk->controller_status().no_radio);
+        {
+            std::lock_guard<std::mutex> g(f.mu);
+            f.no_radio = true;
+        }
+        s.gk->refresh_radio();
+        CHECK(s.gk->controller_status().no_radio);
+        {
+            std::lock_guard<std::mutex> g(f.mu);
+            f.no_radio = false;
+        }
+        s.gk->refresh_radio();
+        CHECK(!s.gk->controller_status().no_radio);
         std::string ks = call(*s.core, {{"cmd", "key_status"}});
         JsonValue kc = sub(sub(parsed(ks), "station"), "channel");
         CHECK(str(kc, "label") == "P1" && str(kc, "service") == "mars" && str(kc, "source") == "controller");
@@ -1749,8 +2036,9 @@ int main() {
         CHECK(wait_for([&] { return s.state(id) == "sent"; }, 5000));
         CHECK(f.count("key") == 1);
 
-        // Cancel is the operator's way out: allowed while handed down, and the log says
-        // the controller had it. It cannot stop the key; a requeue of it is deliberate.
+        // A cancel cannot stop a key that is under way, so it does not answer "ok"
+        // while the result can still come: it says where the message is, and the
+        // state then follows what was transmitted (mARScom-network #34).
         f.key_ms = 800;
         f.hold_result = true;  // still handed down when it is cancelled
         const std::string idc = s.written("FARSTN", "CANCELLED WHILE HANDED DOWN");
@@ -1758,10 +2046,29 @@ int main() {
         s.now = s.now + 2;
         CHECK(ok(call(*s.core, {{"cmd", "key_confirm"}, {"prepare_id", pc}, {"confirm", "Y"}})));
         CHECK(f.count("key") == 2);
-        CHECK(ok(call(*s.core, {{"cmd", "cancel"}, {"id", idc}})) && s.state(idc) == "cancelled");
-        CHECK(has(s.events_text(), "handed to the station controller"));
-        f.key_ms = 1500;
+        rep = call(*s.core, {{"cmd", "cancel"}, {"id", idc}});
+        CHECK(!ok(rep) && has(str(parsed(rep), "error"), "is already with the transmitter and can be on the air") &&
+              has(str(parsed(rep), "error"), "cancel it again"));
+        CHECK(s.state(idc) == "written");
+        CHECK(has(s.events_text(), "not done: it was already handed to the station controller"));
         f.hold_result = false;
+        CHECK(wait_for([&] { return s.state(idc) == "sent"; }, 5000));  // it was keyed
+
+        // No result in the wait time: cancel is the way out, and the log says the
+        // message may have been transmitted. A result that says keyed, late as it
+        // is, shows it as sent.
+        s.core->set_cancel_wait(0);
+        f.hold_result = true;
+        const std::string idw = s.written("FARSTN", "NO RESULT IN TIME");
+        const std::string pw = str(parsed(call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", idw}})), "prepare_id");
+        s.now = s.now + 2;
+        CHECK(ok(call(*s.core, {{"cmd", "key_confirm"}, {"prepare_id", pw}, {"confirm", "Y"}})));
+        CHECK(ok(call(*s.core, {{"cmd", "cancel"}, {"id", idw}})) && s.state(idw) == "cancelled");
+        CHECK(has(s.events_text(), "no result came, so it may have been transmitted"));
+        f.hold_result = false;
+        CHECK(wait_for([&] { return s.state(idw) == "sent"; }, 5000));
+        s.core->set_cancel_wait(300);
+        f.key_ms = 1500;
 
         // The controller refuses it (the token was spent): failed, and now requeue works.
         const std::string id2 = s.written("FARSTN", "REFUSED THEN REQUEUED");

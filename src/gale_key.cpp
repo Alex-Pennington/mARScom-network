@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cstdio>
+#include <atomic>
 #include <ctime>
 #include <chrono>
 #include <cmath>
@@ -107,6 +109,10 @@ GaleKeySocket::GaleKeySocket(std::string path, int timeout_ms) : path_(std::move
 
 GaleKeyReply GaleKeySocket::call(const std::string& request) { return call_within(request, timeout_ms_); }
 
+namespace {
+std::atomic<bool> unanswered_said{false};
+}  // namespace
+
 GaleKeyReply GaleKeySocket::call_within(const std::string& request, int timeout_ms) {
     sockaddr_un addr{};
     if (path_.empty() || path_.size() >= sizeof(addr.sun_path)) return not_reached("no usable controller socket path");
@@ -118,12 +124,17 @@ GaleKeyReply GaleKeySocket::call_within(const std::string& request, int timeout_
     addr.sun_family = AF_UNIX;
     std::memcpy(addr.sun_path, path_.c_str(), path_.size());
     if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0) {
-        std::string why = errno == ENOENT || errno == ECONNREFUSED
-                              ? "the station controller isn't running (nothing answers on " + path_ + ")"
-                              : "the controller's socket: " + std::string(std::strerror(errno));
+        const bool gone = errno == ENOENT || errno == ECONNREFUSED;
+        std::string why = gone ? std::string("the station controller isn't running")
+                               : "the controller's socket: " + std::string(std::strerror(errno));
+        // The path is for the journal only, once until it answers again: an
+        // operator reads this reason in the core log.
+        if (gone && !unanswered_said.exchange(true))
+            std::fprintf(stderr, "station controller: nothing answers on %s\n", path_.c_str());
         ::close(fd);
         return not_reached(why);
     }
+    unanswered_said = false;
     const std::string line = request + "\n";
     // The controller acts only on a whole line: a request cut short is never acted on.
     if (::send(fd, line.data(), line.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(line.size())) {
@@ -571,6 +582,11 @@ void GaleKey::halt() {
     if (sis_) sis_->stop();
 }
 
+namespace {
+// An answered y whose time ended while it waited for the message store.
+constexpr const char* kAnsweredExpired = "the y's time ended before it keyed";
+}  // namespace
+
 void GaleKey::set_clock(std::function<double()> clock) {
     std::lock_guard<std::mutex> g(mu_);
     clock_ = std::move(clock);
@@ -584,6 +600,18 @@ void GaleKey::set_log(std::function<void(const std::string&, const std::string&)
 void GaleKey::set_unanswered(Unanswered f) {
     std::lock_guard<std::mutex> g(mu_);
     unanswered_ = std::move(f);
+}
+
+GaleKey::NoKey::NoKey(GaleKey& k, std::string msg_id) : k_(k), id_(std::move(msg_id)) {
+    std::lock_guard<std::mutex> g(k_.mu_);
+    k_.no_key_.insert(id_);
+    for (auto it = k_.held_.begin(); it != k_.held_.end();)
+        it = it->second.answered && it->second.item.msg_id == id_ ? k_.held_.erase(it) : std::next(it);
+}
+
+GaleKey::NoKey::~NoKey() {
+    std::lock_guard<std::mutex> g(k_.mu_);
+    k_.no_key_.erase(k_.no_key_.find(id_));
 }
 
 void GaleKey::gone(const Held& h, const char* why) {
@@ -624,7 +652,7 @@ void GaleKey::drop_for_emcon() {
             ++it;
             continue;
         }
-        gone(it->second, "EMCON was switched on");
+        gone(it->second, it->second.answered ? "EMCON ended the y before it keyed" : "EMCON was switched on");
         emcon_dropped_[it->first] = it->second.until;
         it = held_.erase(it);
     }
@@ -743,7 +771,7 @@ void GaleKey::drop_expired() {
         it = now > it->second ? emcon_dropped_.erase(it) : std::next(it);
     for (auto it = held_.begin(); it != held_.end();) {
         if (now > it->second.until) {
-            gone(it->second, "the y expired unanswered");
+            gone(it->second, it->second.answered ? kAnsweredExpired : "the y expired unanswered");
             it = held_.erase(it);
         } else {
             ++it;
@@ -974,11 +1002,43 @@ std::string dialog_of(const std::string& kind) {
 }
 }  // namespace
 
-bool GaleKey::take_kind(const std::string& prepare_id, const std::string& want, Held& out, std::string* error) {
+bool GaleKey::answer(const std::string& prepare_id, Held& out, std::string* error) {
+    return take_kind(prepare_id, "", out, error, true);
+}
+
+bool GaleKey::answered(const std::string& prepare_id, bool use, std::string* error) {
+    TellGone tg{*this};
+    std::lock_guard<std::mutex> g(mu_);
+    const auto it = held_.find(prepare_id);
+    if (it == held_.end()) {
+        const auto d = emcon_dropped_.find(prepare_id);
+        if (error)
+            *error = d != emcon_dropped_.end() && clock_() <= d->second
+                         ? kEmconSince
+                         : "no such y dialog held (cancelled, used or expired): open it again";
+        return false;
+    }
+    if (no_key_.count(it->second.item.msg_id)) {
+        held_.erase(it);
+        if (error) *error = "no such y dialog held (cancelled, used or expired): open it again";
+        return false;
+    }
+    if (clock_() > it->second.until) {
+        gone(it->second, kAnsweredExpired);
+        held_.erase(it);
+        if (error) *error = "that y dialog has expired (gale-key's token lasts 120 s): open it again";
+        return false;
+    }
+    if (use) held_.erase(it);
+    return true;
+}
+
+bool GaleKey::take_kind(const std::string& prepare_id, const std::string& want, Held& out, std::string* error,
+                        bool keep) {
     TellGone tg{*this};
     std::lock_guard<std::mutex> g(mu_);
     auto it = held_.find(prepare_id);
-    if (it == held_.end()) {
+    if (it == held_.end() || it->second.answered) {
         const auto d = emcon_dropped_.find(prepare_id);
         if (error)
             *error = d != emcon_dropped_.end() && clock_() <= d->second
@@ -1012,7 +1072,8 @@ bool GaleKey::take_kind(const std::string& prepare_id, const std::string& want, 
         return false;
     }
     out = it->second;
-    held_.erase(it);
+    if (keep) it->second.answered = true;
+    else held_.erase(it);
     return true;
 }
 
@@ -1773,6 +1834,8 @@ void GaleKey::take_radio(const GaleKeyReply& r) {
     const auto* keyer = r.answered && r.ok ? member(r.body, "keyer") : nullptr;
     ctl_.keyer = keyer ? text_of(*keyer, "state") : std::string();
     if (ctl_.keyer != "answering" && ctl_.keyer != "not answering" && ctl_.keyer != "not known") ctl_.keyer.clear();
+    const auto* none = r.answered && r.ok ? member(r.body, "no_radio") : nullptr;
+    ctl_.no_radio = none && none->type == JsonValue::Type::Bool && none->b;
     radio_ = rr;
     if (got) {
         ctl_.answered = true;
@@ -1811,9 +1874,15 @@ GaleKeyReply GaleKey::status() {
 
 // ------------------------------------------------------------------ link = controller
 
+void GaleKey::set_shown(std::function<std::string(const std::string&)> f) {
+    shown_ = std::move(f);
+    if (sis_) sis_->set_shown(shown_);
+}
+
 void GaleKey::set_sis(std::shared_ptr<SisControllerLink> sis) {
     sis_ = std::move(sis);
     if (!sis_) return;
+    sis_->set_shown(shown_);
     {
         std::lock_guard<std::mutex> g(mu_);
         settle_wait_s_ = sis_->config().settle_wait_s;
@@ -2161,7 +2230,12 @@ std::string GaleKey::send_channel(const std::string& service, std::string* why) 
                 w = no_frequency(text_of(e, "why"));
                 break;
             }
-    if (why) *why = w.empty() ? "no channel for service " + shown_(service) : w;
+    if (why) {
+        *why = w.empty() ? "no channel for service " + shown_(service) : w;
+        // radio = none: say that first, or the operator reads only a channel fault (web#67).
+        const JsonValue* none = r.ok ? member(r.body, "no_radio") : nullptr;
+        if (none && none->type == JsonValue::Type::Bool && none->b) *why = "this station has no transmitter; " + *why;
+    }
     return "";
 }
 
@@ -2236,30 +2310,46 @@ GaleKey::Prepared GaleKey::prepare_sis(const KeyItem& it) {
     return p;
 }
 
-bool GaleKey::linked_arq(const std::string& service, const std::string& to) {
-    // The controller labels a linked node with its first address (to).
-    // A receipt may be addressed to any of the node's other addresses.
+namespace {
+// The controller labels a linked node with its first address (to).
+// A receipt may be addressed to any of the node's other addresses.
+bool link_reaches(const JsonValue& e, const std::string& to) {
     if (to.empty()) return false;
-    GaleKeyReply st = status();
-    const JsonValue* l = st.answered ? member(st.body, "linked") : nullptr;
-    if (!l || !l->is_array()) return false;
     auto upper = [](std::string x) {
         for (auto& ch : x) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
         return x;
     };
     const auto destination = upper(to);
+    if (upper(text_of(e, "to")) == destination) return true;
+    const auto* addresses = member(e, "addresses");
+    if (!addresses || !addresses->is_array()) return false;
+    for (const auto& address : addresses->arr)
+        if (address.type == JsonValue::Type::String && upper(address.s) == destination) return true;
+    return false;
+}
+}  // namespace
+
+bool GaleKey::linked_arq(const std::string& service, const std::string& to) {
+    if (to.empty()) return false;
+    GaleKeyReply st = status();
+    const JsonValue* l = st.answered ? member(st.body, "linked") : nullptr;
+    if (!l || !l->is_array()) return false;
     for (const auto& e : l->arr) {
         const JsonValue* a = member(e, "arq");
         const bool arq = a && a->type == JsonValue::Type::Bool && a->b;
-        if (!arq || text_of(e, "service") != service) continue;
-        if (upper(text_of(e, "to")) == destination) return true;
-        const auto* addresses = member(e, "addresses");
-        if (!addresses || !addresses->is_array()) continue;
-        for (const auto& address : addresses->arr) {
-            if (address.type == JsonValue::Type::String && upper(address.s) == destination) return true;
-        }
+        if (arq && text_of(e, "service") == service && link_reaches(e, to)) return true;
     }
     return false;
+}
+
+bool GaleKey::linked_elsewhere(const std::string& service, const std::string& to) {
+    GaleKeyReply st = status();
+    if (!st.answered) return true;
+    const JsonValue* l = member(st.body, "linked");
+    if (!l || !l->is_array()) return false;
+    return std::any_of(l->arr.begin(), l->arr.end(), [&](const JsonValue& e) {
+        return text_of(e, "service") == service && !link_reaches(e, to);
+    });
 }
 
 GaleKeyReply GaleKey::submit_sis(const KeyItem& it, const std::string& standing, const std::string& sha256,
@@ -2294,16 +2384,18 @@ GaleKeyReply GaleKey::submit_sis(const KeyItem& it, const std::string& standing,
     }
     s.arq = it.transport == "arq" || (it.transport.empty() && linked_arq(it.service, it.to));
     if (s.arq) s.arq_peer = it.to;
+    s.to = it.to;
     std::string why;
     const auto metadata = [this, &s, &standing, &it, period](uint8_t sap, std::string* error) {
         JsonWriter w;
         w.begin_object().field("cmd", "sis_payload_mode").field("service", s.service)
             .field("sap", static_cast<int>(sap)).field("sha256", s.sha256)
-            .field("payload_mode", s.payload_mode).field("arq_peer", s.arq_peer);
+            .field("payload_mode", s.payload_mode).field("arq_peer", s.arq_peer)
+            .field("recipient", s.to);
         if (s.automatic) w.field("standing", standing);
         if (!it.required_channel.empty()) w.field("required_channel", it.required_channel);
         w.end_object();
-        const auto reply = ask_within(w.str(), 2000);
+        auto reply = ask_within(w.str(), 2000);
         // EMCON ordered while the controller was asked: the frame is not written.
         if (period && emcon_since(*period)) {
             if (error) *error = kEmconSince;
@@ -2313,6 +2405,26 @@ GaleKeyReply GaleKey::submit_sis(const KeyItem& it, const std::string& standing,
             text_of(reply.body, "required_channel") != it.required_channel) {
             if (error) *error = "the station controller did not accept the required net channel";
             return false;
+        }
+        // A controller that does not repeat the recipient is an older one. It gives
+        // an operator's message to the linked station, whoever it is for.
+        if (!s.automatic && !s.arq && (s.to.empty() || text_of(reply.body, "recipient") != s.to)) {
+            // With no payload modes in the table it takes no metadata, and needs none.
+            if (!reply.ok && s.payload_mode.empty() && it.required_channel.empty() &&
+                reply.reason == "payload mode is not configured for this service")
+                reply.ok = true;
+            const bool elsewhere = reply.ok && linked_elsewhere(s.service, s.to);
+            // EMCON ordered during that status read: the frame is not written.
+            if (period && emcon_since(*period)) {
+                if (error) *error = kEmconSince;
+                return false;
+            }
+            if (elsewhere) {
+                if (error)
+                    *error = "a link to another station is up, and this station controller does not check who the "
+                             "message is for. End that link, then send the message again";
+                return false;
+            }
         }
         if (!reply.ok && error)
             *error = reply.reason.empty() ? "the controller did not accept payload mode metadata" : reply.reason;
@@ -2351,6 +2463,11 @@ void GaleKey::on_sis(const std::string& burst, const std::string& msg_id, const 
             if (text_of(e, "sha256") == sha256) {
                 channel = no_frequency(text_of(e, "channel"));
                 if (!success && !text_of(e, "why").empty()) said = no_frequency(text_of(e, "why"));
+                // The controller sent it on the 5066 link by itself: the far station confirmed it.
+                if (const JsonValue* arq = member(e, "arq");
+                    outcome == SisOutcome::keyed && arq && arq->type == JsonValue::Type::Bool && arq->b &&
+                    text_of(e, "result") == "delivered")
+                    outcome = SisOutcome::delivered;
                 break;
             }
     SisResult f;

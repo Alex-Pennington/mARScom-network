@@ -10,7 +10,32 @@ bool Core::handed_down(const Message& m, std::string* error) {
     return true;
 }
 
+// The mark is a flag of the store, by the outgoing message's id. Ids are never
+// used again, so a mark that stays after its message is gone does nothing.
+bool Core::stop_marked(const std::string& id) { return store_.flag("stop_asked:" + id); }
+
+void Core::set_stop_mark(const std::string& id, bool v) {
+    if (v || stop_marked(id)) store_.set_flag("stop_asked:" + id, v);
+}
+
+bool Core::stop_asked(const std::string& id) {
+    std::lock_guard<std::mutex> g(mu_);
+    return stop_marked(id);
+}
+
+int Core::cancel_wait_s() const {
+    if (cancel_wait_s_ >= 0) return cancel_wait_s_;
+    if (!sis_link()) return 300;
+    const auto& c = gk_->sis()->config();
+    const int ttl = c.ttl_seconds ? static_cast<int>(c.ttl_seconds) : 600;  // 0: no limit
+    return ttl + c.answer_grace_s + c.settle_wait_s + 10;
+}
+
 bool Core::cancel(const std::string& id, std::string* error, const std::string& by) {
+    // Before the wait for the store: a y that waits for the same store must not
+    // get it first and key what this answers "ok" to.
+    std::optional<GaleKey::NoKey> no_key;
+    if (gk_) no_key.emplace(*gk_, id);
     StoreTurn g(*this, Turn::operate);
     auto m = store_.get(id);
     if (!m || m->direction != "out") return refuse(error, "no message " + id + " of ours");
@@ -20,19 +45,38 @@ bool Core::cancel(const std::string& id, std::string* error, const std::string& 
         m->state != "failed" && m->state != "written")
         return refuse(error, id + " is " + m->state +
                                  "; only queued, held, written, sent, unacked or failed traffic can be cancelled");
-    // A handed-down message can be cancelled, but the cancel cannot stop a key already under way.
+    // A handed-down message is on its way to the air and the cancel cannot stop
+    // it, so it is not answered "ok" while its result can still come
+    // (cancel_wait_s). After that time cancel is the way out for a message whose
+    // result never came.
     std::string handed;
     const bool was_handed = handed_down(*m, &handed);
+    if (was_handed) {
+        const auto at = handed_at_.find(id);
+        if (at != handed_at_.end() &&
+            std::chrono::steady_clock::now() - at->second < std::chrono::seconds(cancel_wait_s())) {
+            log(id, "cancel by " + by + " not done: it was already handed to the station controller");
+            // The operator's stop is kept though the cancel is refused: the
+            // refusal returns false and does not roll the turn back, so g
+            // commits the mark as it goes. The BBS's own cancel leaves none.
+            if (by == "the operator") set_stop_mark(id, true);
+            return refuse(error, id + " is already with the transmitter and can be on the air. Wait for its result. "
+                                      "If no result comes in " +
+                                      std::to_string((cancel_wait_s() + 59) / 60) + " minutes, cancel it again.");
+        }
+    }
     store_.set_state(id, "cancelled", "cancelled by " + by);
     y_undo_.erase(id);
     log(id, "cancelled by " + by + " (was " + m->state + ")" +
-                (was_handed ? "; it had been handed to the station controller, whose key may still be under way: "
-                              "check the log before requeueing it"
+                (was_handed ? "; it had been handed to the station controller and no result came, so it may have "
+                              "been transmitted: check the log before requeueing it"
                             : std::string()));
     return true;
 }
 
 bool Core::hold(const std::string& id, std::string* error) {
+    std::optional<GaleKey::NoKey> no_key;  // as in cancel
+    if (gk_) no_key.emplace(*gk_, id);
     StoreTurn g(*this, Turn::operate);
     auto m = store_.get(id);
     if (!m || m->direction != "out") return refuse(error, "no message " + id + " of ours");
@@ -100,6 +144,7 @@ bool Core::release(const std::string& id, std::string* error) {
     wake_loopback_locked();
     // The operator's own from here: no standing grant keys it, only a y.
     store_.set_key_mode(id, "");
+    set_stop_mark(id, false);
     // Its y answered n puts it back on hold.
     y_undo_[id] = YUndo{};
     y_undo_[id].held = true;
@@ -152,6 +197,7 @@ bool Core::requeue(const std::string& id, std::string* error) {
     wake_loopback_locked();
     // The operator's own from here: no standing grant keys it, only a y.
     store_.set_key_mode(id, "");
+    set_stop_mark(id, false);
     key_retry_.erase(id);
     // Taken from held: its y answered n puts it back on hold.
     y_undo_.erase(id);
@@ -235,6 +281,7 @@ void Core::heard(const std::string& who, const std::set<std::string>& nacked) {
         if (sis_link() && m.world != rx_service_) continue;
         if (nacked.count(m.id)) continue;  // wait for a later, independent hearing
         if (waits_for_y(m.id)) continue;  // the operator's requeue sends it, never the core by itself
+        if (stop_marked(m.id)) continue;  // he asked to cancel it: only his requeue sends it again
         if (store_.out_receipt(m.id)) continue;  // the next hop receipted this copy
         Route rt = route_for(m.world.empty() ? std::string("(none)") : m.world, m.dst, m.channel);
         if (!rt.ok && !rt.no_table) {
@@ -264,6 +311,13 @@ void Core::no_ack(const Message& m, const std::string& why) {
         log(m.id, why + ", after " + std::to_string(m.sends) +
                       " send(s): unacked. The station controller keys it only on your y, so it is not written again "
                       "by itself: requeue it to send it again");
+        return;
+    }
+    // The operator asked to cancel it while the controller had it: it is not
+    // written again by itself.
+    if (stop_marked(m.id)) {
+        store_.set_state(m.id, "unacked", why);
+        log(m.id, why + ", after " + std::to_string(m.sends) + " send(s): unacked");
         return;
     }
     if (m.sends <= cfg_.ack_retries) {

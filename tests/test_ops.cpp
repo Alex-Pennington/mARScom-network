@@ -130,6 +130,21 @@ int main() {
     CHECK(ok(r) && num(r, "imported") == 5);
     CHECK(first(r, "dropped_columns").s == "phone" && !str(r, "note").empty());
     CHECK(first(r, "errors").s.find("line 7") == 0);
+    // A save that changes nothing keeps the entry's source (mARScom-web#67).
+    {
+        auto save = [&](const char* note) {
+            CHECK(ok(call(a, {{"cmd", "book_put"}, {"world", "mars"}, {"name", "STA-B"}, {"ri", "RXXXB"},
+                              {"ale", "STAB"}, {"note", note}})));
+            return str(first(call(a, {{"cmd", "book_get"}, {"name", "STA-B"}}), "entries"), "source");
+        };
+        CHECK(save("practice station") == "test");
+        CHECK(save("changed") == "local");
+        // An import gives its own source, also when every field is as stored.
+        CHECK(ok(call(a, {{"cmd", "book_import"}, {"source", "install"}, {"service", "mars"},
+                          {"csv", "name,ri,ale,note\nSTA-B,RXXXB,STAB,changed\n"}})));
+        CHECK(str(first(call(a, {{"cmd", "book_get"}, {"name", "STA-B"}}), "entries"), "source") == "install");
+        CHECK(save("changed") == "install");
+    }
 
     r = call(a, {{"cmd", "book_resolve"}, {"to", "exer net"}});
     CHECK(ok(r) && r.get("stations")->arr.size() == 2);
@@ -352,6 +367,94 @@ int main() {
         if (id.empty()) std::cout << "net_open with a store write inside it: " << err << "\n";
         CHECK(!id.empty() && o.net_get(id) && o.net_get(id)->name == "BIG NET" && writes > 0);
         sqlite3_close(store);
+    }
+
+    // A collective's member that the book doesn't have goes as written, so it
+    // is a call that messages take, or nothing of the send is queued
+    // (mARScom-apps #74). The refusal names it and the collective that holds it.
+    {
+        auto put = [&](const std::string& name, const std::string& members) {
+            return ok(call(a, {{"cmd", "book_put"}, {"world", "mars"}, {"name", name}, {"kind", "collective"},
+                              {"members", members}}));
+        };
+        CHECK(put("SHORTM", "STA-B;AB"));
+        CHECK(put("DIGITM", "12345"));
+        CHECK(put("SPACEM", "STA-B;HAM NOBODY"));
+        CHECK(put("OUTER", "STA-B;SHORTM"));
+        // A call sign and a routing indicator that the book doesn't have.
+        CHECK(put("GOODM", "STA-B;AAR9ZZ;UHAAAA"));
+        auto queued = [&] { return call(a, {{"cmd", "list"}}).get("messages")->arr.size(); };
+        const size_t before = queued();
+        auto refused = [&](const JsonValue& v, const char* holder, const char* member) {
+            std::string all = str(v, "error");
+            if (const JsonValue* i = v.get("issues"))
+                for (const auto& x : i->arr) all += " " + str(x, "text") + " " + str(x, "fix");
+            const bool good =
+                !ok(v) && all.find(std::string(holder) + " lists " + member + ", which messages do not take.") !=
+                              std::string::npos &&
+                all.find(std::string("In BOOK, add ") + member + " with a call of 3 to 12") != std::string::npos &&
+                queued() == before;
+            if (!good) std::cerr << "  not refused for " << member << ": " << all << "\n";
+            return good;
+        };
+        auto send = [&](const char* to) {
+            return call(a, {{"cmd", "send"}, {"service", "mars"}, {"to", to}, {"body", "X\n"}});
+        };
+        auto compose = [&](const char* cmd, const char* to) {
+            return call(a, {{"cmd", cmd}, {"service", "mars"}, {"template", "FREE_FORM"},
+                            {"procedure", "ACP127_PLAINDRESS"}, {"prec", "R"}, {"routing", to},
+                            {"originator", "NCS-A"}, {"from", "NCS-A"}, {"to", "UHAAAA/NET"}, {"class", "UNCLAS"},
+                            {"text", "SHORT MEMBER"}});
+        };
+        CHECK(refused(send("SHORTM"), "SHORTM", "AB"));
+        CHECK(refused(send("DIGITM"), "DIGITM", "12345"));
+        CHECK(refused(send("SPACEM"), "SPACEM", "HAM NOBODY"));
+        CHECK(refused(send("OUTER"), "SHORTM", "AB"));
+        CHECK(refused(compose("compose_send", "SHORTM"), "SHORTM", "AB"));
+        CHECK(refused(compose("compose_send", "DIGITM"), "DIGITM", "12345"));
+        const JsonValue checked = compose("compose_check", "SHORTM");
+        const JsonValue* ready = checked.get("ready");
+        CHECK(ready && !ready->b);
+        CHECK(refused(send("OUTER,GOODM"), "SHORTM", "AB"));
+        const JsonValue sent = send("GOODM");
+        CHECK(ok(sent) && sent.get("ids") && sent.get("ids")->arr.size() == 3);
+        for (const char* name : {"SHORTM", "DIGITM", "SPACEM", "OUTER", "GOODM"})
+            CHECK(ok(call(a, {{"cmd", "book_remove"}, {"name", name}})));
+    }
+
+    // What the queue refuses is refused before send_acp127 or send_acp126
+    // takes a serial number (mARScom-apps #74).
+    {
+        CHECK(ok(call(a, {{"cmd", "book_put"}, {"world", "mars"}, {"name", "TWO"}, {"call", "AB"}, {"ale", "AB"}})));
+        auto acp127 = [&](const char* to) {
+            return call(a, {{"cmd", "send_acp127"}, {"service", "mars"}, {"to_station", to}, {"channel", "QQQ"},
+                            {"routing", "UHAAAA"}, {"originator_ri", "UHCCCC"}, {"from", "NCS-A"}, {"to", "UHAAAA"},
+                            {"text", "SERIAL CHECK"}});
+        };
+        auto acp126 = [&](const char* to) {
+            return call(a, {{"cmd", "send_acp126"}, {"service", "mars"}, {"to_station", to}, {"channel", "QQQ"},
+                            {"calls", "STA-B"}, {"station", "NCS-A"}, {"text", "SERIAL CHECK"}});
+        };
+        // The number after `mark` in the message: the station's serial.
+        auto serial = [&](const JsonValue& v, const char* mark) {
+            const std::string m = str(v, "message");
+            const auto at = m.find(mark);
+            if (!ok(v) || at == std::string::npos) {
+                std::cerr << "  no serial: " << str(v, "error") << m << "\n";
+                return -100;
+            }
+            return std::atoi(m.c_str() + at + std::string(mark).size());
+        };
+        const int first127 = serial(acp127("STA-B"), "#");
+        const int first126 = serial(acp126("STA-B"), " NR ");
+        CHECK(first127 > 0 && first126 > 0);
+        CHECK(!ok(acp127("TWO")) && !ok(acp127("AB")) && !ok(acp126("TWO")));
+        a.set_services(test_services_without({"ACP127_PLAINDRESS", "ACP126_SIMPLE"}));
+        CHECK(!ok(acp127("STA-B")) && !ok(acp126("STA-B")));
+        a.set_services(test_services());
+        CHECK(serial(acp127("STA-B"), "#") == first127 + 1);
+        CHECK(serial(acp126("STA-B"), " NR ") == first126 + 1);
+        CHECK(ok(call(a, {{"cmd", "book_remove"}, {"name", "TWO"}})));
     }
 
     fs::remove_all(dir);

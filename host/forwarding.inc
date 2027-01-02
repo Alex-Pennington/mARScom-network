@@ -33,6 +33,19 @@ Routed Engine::route_one(const Held& m, const Rule& r, const Settings&, bool dry
 }
 
 bool Engine::send_routed(Routed& rt) {
+    // A row due again whose copy the operator asked to cancel is not sent: it
+    // stands queued on that copy again, at that copy's address.
+    if (!rt.out_id.empty() && core_.stop_asked(rt.out_id)) {
+        rt.state = "queued";
+        rt.ale_pos = std::max(0, rt.ale_pos - 1);
+        Stmt u(db_, "UPDATE bbs_routed SET state = 'queued', ale_pos = ? WHERE msg_id = ?");
+        u.bind(1, static_cast<int64_t>(rt.ale_pos)).bind(2, rt.msg_id);
+        u.step();
+        if (told_receipted_.insert("stop:" + rt.out_id).second)
+            core_.note("BBS: routed " + rt.msg_id + ": the operator asked to cancel " + rt.out_id +
+                       ", so the rule's next ALE address is not called");
+        return false;
+    }
     std::string why = gate(true);
     auto save = [&]() {
         Stmt u(db_, "UPDATE bbs_routed SET state = ?, out_id = ?, processed = ?, why = ?, ale_pos = ? WHERE msg_id = ?");
@@ -420,7 +433,7 @@ void Engine::pump() {
     // Routed traffic whose time has come and whose gate is open.
     std::vector<Routed> due;
     {
-        Stmt s(db_, "SELECT msg_id, rule, due, ale_pos FROM bbs_routed WHERE state = 'due' AND due <= ?"
+        Stmt s(db_, "SELECT msg_id, rule, due, ale_pos, out_id, processed FROM bbs_routed WHERE state = 'due' AND due <= ?"
                     " ORDER BY due, rowid");
         s.bind(1, clock_());
         while (s.step()) {
@@ -429,6 +442,8 @@ void Engine::pump() {
             r.rule = s.i64(1);
             r.due = s.i64(2);
             r.ale_pos = static_cast<int>(s.i64(3));
+            r.out_id = s.text(4);
+            r.processed = s.i64(5) != 0;  // save() writes it back
             r.state = "due";
             due.push_back(r);
         }
@@ -459,6 +474,14 @@ void Engine::next_ale() {
             if (told_receipted_.insert(q.out_id).second)
                 core_.note("BBS: routed " + q.msg_id + " was receipted by " + r->by + " (" + q.out_id +
                            "): next hop receipted, so the rule's next ALE address is not called");
+            continue;
+        }
+        // The operator asked to cancel this copy while the controller had it:
+        // no further address is called. The row stays "queued".
+        if (core_.stop_asked(q.out_id)) {
+            if (told_receipted_.insert("stop:" + q.out_id).second)
+                core_.note("BBS: routed " + q.msg_id + ": the operator asked to cancel " + q.out_id +
+                           ", so the rule's next ALE address is not called");
             continue;
         }
         std::optional<Rule> rule;

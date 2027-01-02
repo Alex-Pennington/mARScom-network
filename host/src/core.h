@@ -172,6 +172,11 @@ public:
     std::string payload_mode_refusal(const std::string& service, const std::string& mode) const;
     std::string submit(const std::string& to, char prec, const std::string& body, std::string* error,
                        const SendOpts& o = SendOpts());
+    // Why submit refuses this send, or "". A caller that takes serial numbers
+    // asks first, so a refused message uses up none. *route and *source are set
+    // when nothing refuses.
+    std::string send_refusal(const std::string& to, char prec, const std::string& body, const SendOpts& o,
+                             Route* route = nullptr, std::string* source = nullptr);
 
     // The messages one request queues are stored together or not at all
     // (mARScom-network #30). While a Batch is open on a thread, submit gives
@@ -347,7 +352,7 @@ public:
     // Writes a line to the station's event log (key loads and zeroizes).
     void note(const std::string& text) override;
     // The same, against one message (its EVENTS tab): operator marks, QSLs, retransmits.
-    void note_on(const std::string& msg_id, const std::string& text);
+    void note_on(const std::string& msg_id, const std::string& text) override;
     // Deletes these messages (the in box's purge, api_inbox.cpp, which picks
     // them) and writes one line saying so. Returns how many went.
     int purge(const std::vector<std::string>& ids, const std::string& why);
@@ -427,6 +432,10 @@ public:
     bool hold(const std::string& id, std::string* error);     // queued -> held
     bool release(const std::string& id, std::string* error);  // held -> queued
     bool requeue(const std::string& id, std::string* error);  // failed, unacked, cancelled, expired -> queued
+    // The operator asked to cancel this outgoing message and was refused,
+    // because the controller had it. Until he orders it again (requeue,
+    // release, y), the BBS calls no further address for it.
+    bool stop_asked(const std::string& id);
 
     // Orderwire: operator-to-operator text, sent as typed with no frame, no
     // serial and no ack, ahead of traffic. Not kept as a message; the log
@@ -467,7 +476,17 @@ public:
     bool key_item(const std::string& msg_id, const std::string& burst, KeyItem& it, std::string* error) override;
     // The same checks again, then the burst is marked asked (once) just
     // before the key goes: false with *error when it may not go now.
-    bool claim_key(const KeyItem& it, std::string* error) override;
+    bool claim_key(const KeyItem& it, std::string* error,
+                   const std::function<bool(std::string*)>& take = {}) override;
+    // For tests: how long after a hand-down cancel waits for the result.
+    void set_cancel_wait(int seconds) { cancel_wait_s_ = seconds; }
+    // For tests: as if id had been handed down this much earlier.
+    void age_handed(const std::string& id, int seconds) {
+        std::lock_guard<std::mutex> g(mu_);
+        handed_at_[id] -= std::chrono::seconds(seconds);
+    }
+    // For tests: run in claim_key's turn, just before the y is taken.
+    void set_before_take(std::function<void()> f) { before_take_ = std::move(f); }
     // gale-key never got the key: the burst may be asked again.
     void unclaim_key(const KeyItem& it) override;
     // What a y dialog answered n undoes (docs/api.md, qsl and "hold, release,
@@ -605,6 +624,9 @@ private:
     // operator's own (no standing mode): only his y keys it, so the core never
     // writes it again by itself. Caller holds mu_.
     bool waits_for_y(const std::string& id);
+    // The mark behind stop_asked, in the store. Caller holds mu_.
+    bool stop_marked(const std::string& id);
+    void set_stop_mark(const std::string& id, bool v);
     void no_ack(const Message& m, const std::string& why);
     void loose_in(const std::string& bytes, Hearings& hearings);
     void flush_loose();
@@ -734,6 +756,17 @@ private:
     std::unique_ptr<GaleKey> orders_;
     GaleKey* orders_made();
     std::set<std::string> key_queued_;    // automatic keys handed to gale-key's thread, not yet claimed
+    // When each message was handed to the station controller (or found handed
+    // at the start): cancel is refused while its result can still come.
+    std::map<std::string, std::chrono::steady_clock::time_point> handed_at_;
+    int cancel_wait_s_ = -1;  // set_cancel_wait; -1: cancel_wait_s()
+    // The longest a handed-down message stays "written" while its result can
+    // still come, from its hand-down (or from the start that found it handed
+    // down). link = controller: the frame's time to live, the wait for the
+    // answer after it, the wait on status after that, and 10 s. A result that
+    // comes, or ends as unknown, sooner changes the state, and cancel then goes
+    // by the state. Else 300 s: nothing holds the burst but its result file.
+    int cancel_wait_s() const;
     std::map<std::string, std::chrono::steady_clock::time_point> key_retry_;  // gale-key wasn't reached: not before
     std::set<std::string> key_told_;      // bursts already logged as never to be asked of gale-key
     // An ACK or orderwire written to the outbox (not a message: memory only).
@@ -754,6 +787,7 @@ private:
         int64_t qsl_at = 0;  // the qsl_at that qsl set on it (0: none)
     };
     std::map<std::string, YUndo> y_undo_;
+    std::function<void()> before_take_;  // set_before_take
     // y dialogs GaleKey dropped without their y: message id, why. Its own
     // lock, never mu_: GaleKey tells of them on threads that may hold mu_.
     std::mutex y_mu_;

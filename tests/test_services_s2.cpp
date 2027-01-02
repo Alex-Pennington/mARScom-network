@@ -371,9 +371,12 @@ int main() {
         const std::string why_am = "the amateur service's address TESTAM1 is not this station's keypair STA-A";
         // An amateur COMSPOT goes unsigned, and says why, on the reply and the message.
         c = parsed(api(*core, R"({"cmd":"compose_send","service":"amateur","to_station":"TEST-HM1",)" + comspot + "}"));
-        CHECK(okv(c) && c.get("signed") && !bl(c, "signed") && str(c, "unsigned_why") == why_am + ": sent unsigned");
+        CHECK(okv(c) && c.get("signed") && !bl(c, "signed") && str(c, "unsigned_why") == why_am + ": not signed");
         CHECK(!contains(str(c, "message"), "[SIG:") && contains(str(c, "message"), "\nDE TESTAM1 "));
-        CHECK(on_message(str(c, "id"), why_am + ": sent unsigned"));
+        CHECK(on_message(str(c, "id"), why_am + ": not signed"));
+        // It only waits here: its words do not say that it went.
+        auto waits = core->get(str(c, "id"));
+        CHECK(waits && waits->state == "queued" && !contains(str(c, "unsigned_why"), "sent"));
         core->cancel(str(c, "id"), &err);
         // A MARS one is signed by the keypair, and carries no unsigned_why.
         c = parsed(api(*core, R"({"cmd":"compose_send","service":"mars","to_station":"STA-B",)" + comspot + "}"));

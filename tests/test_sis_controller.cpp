@@ -17,6 +17,7 @@
 #include "check.h"
 #include "services_fixture.h"
 
+#include <sqlite3.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -126,6 +127,7 @@ struct FakeController {
     // closes after the key: status.last says keyed, and no answer was sent)
     std::string mode = "confirm";
     std::string radio_channel = "P1", radio_service = "mars";  // where the transmitting radio is
+    std::optional<bool> no_radio;                              // status "no_radio"; absent when not set
     std::string reject_why = "refused: channel P1: passband outside the data segments of service mars";
     std::mutex mu;
     std::vector<Bind> binds;
@@ -148,7 +150,12 @@ struct FakeController {
         std::string check;  // JSON text of the entry's content check; "" for none (an older gale-rx)
     };
     std::vector<Heard> heard;
+    bool repeats_recipient = true;  // false: an older controller, which ignores the field
+    bool promote = false;           // a non-ARQ request went on the 5066 link: status.last says delivered, by ARQ
+    bool needs_modes = false;       // it refuses metadata for a service with no payload modes, as an older one does
     bool status_silent = false;  // status gets no answer
+    std::function<void()> on_status;  // run once, as the next status arrives (under no lock)
+    std::function<void()> after_metadata;  // moved to on_status when metadata arrives: run at the status after it
     std::atomic<bool> run{false};
     std::vector<int> lfds;
     std::vector<std::string> lnames;  // the service of each SIS listener ("" the local socket)
@@ -241,7 +248,9 @@ struct FakeController {
         for (auto& [k, v] : send_channel)
             if (v.empty()) w.field_null(k);
             else w.field(k, v);
-        w.end_object().begin_array("waiting");
+        w.end_object();
+        if (no_radio) w.field("no_radio", *no_radio);
+        w.begin_array("waiting");
         for (auto& [k, v] : send_channel)
             if (v.empty())
                 w.begin_object().field("service", k).field("why", "no channel for service " + k + " (no park)").end_object();
@@ -285,6 +294,12 @@ struct FakeController {
         }
         JsonValue req;
         parse_json(buf.substr(0, buf.find('\n')), req);
+        std::function<void()> hook;
+        if (str(req, "cmd") == "status") {
+            std::lock_guard<std::mutex> g(mu);
+            hook.swap(on_status);
+        }
+        if (hook) hook();
         std::string reply;
         {
             std::lock_guard<std::mutex> g(mu);
@@ -312,11 +327,18 @@ struct FakeController {
                 reply = str(req, "token") == "TOK-STANDING-1" ? R"({"ok":true})"
                                                               : R"({"ok":false,"reason":"grant needs the standing prepare's token"})";
             else if (cmd == "sis_payload_mode") {
+                if (after_metadata) std::swap(on_status, after_metadata);
                 const auto* sap = req.get("sap");
                 const bool automatic = sap && sap->type == JsonValue::Type::Number && sap->n == 14;
+                JsonWriter w;
+                w.begin_object().field("ok", true);
+                if (repeats_recipient) w.field("recipient", str(req, "recipient"));
+                w.end_object();
                 reply = str(req, "sha256").size() == 64 && (!automatic || !str(req, "standing").empty())
-                            ? R"({"ok":true})"
+                            ? w.str()
                             : R"({"ok":false,"reason":"submission metadata is incomplete"})";
+                if (needs_modes && !automatic && str(req, "payload_mode").empty() && str(req, "arq_peer").empty())
+                    reply = R"({"ok":false,"reason":"payload mode is not configured for this service"})";
             } else if (cmd == "revoke") reply = R"({"ok":true})";
             else reply = R"({"ok":false,"reason":"not a request the core sends"})";
         }
@@ -334,7 +356,8 @@ struct FakeController {
             .field("sha256", sha)
             .field("service", r.service)
             .field("channel", send_channel[r.service])
-            .field("result", !confirm ? "refused" : r.p.service.tx_mode == s5066::kArq ? "delivered" : "keyed")
+            .field("result", !confirm ? "refused" : promote || r.p.service.tx_mode == s5066::kArq ? "delivered" : "keyed")
+            .field("arq", promote || r.p.service.tx_mode == s5066::kArq)
             .field("why", confirm ? std::string() : reject_why)
             .end_object();
         last.insert(last.begin(), e.str());
@@ -909,6 +932,316 @@ static void capture_admission(const fs::path& base) {
     f.stop();
 }
 
+// ---------------------------------------------------------------- a refused cancel stops the routing
+
+// A station whose BBS routes UHW traffic to two ALE addresses in turn, with one
+// such message heard and its copy to the first address made. The controller
+// keeps each request until the test answers it.
+struct RoutedCopy {
+    fs::path base, dir;
+    FakeController f;
+    std::unique_ptr<Station> s;
+    bbs::Engine* engine = nullptr;
+    std::string one;  // the copy to the first address
+
+    RoutedCopy(const fs::path& b, const std::string& name, bool standing, int ack_timeout_s = 600)
+        : base(b), dir(b / name) {
+        std::cout << "  case " << name << std::endl;
+        f.dir = base;
+        f.mode = "hold";
+        f.start({"mars", "amateur"});
+        s = std::make_unique<Station>(
+            dir, base,
+            [](SisLinkConfig& c) {
+                c.ttl_seconds = 600;
+                c.answer_grace_s = 270;
+                c.settle_wait_s = 270;
+                c.settle_retry_ms = 60000;
+            },
+            ack_timeout_s);
+        CHECK(wait_for([&] { return s->link->bound("mars", false) && s->link->bound("mars", true); }, 5000));
+        engine = &bbs::engine(*s->core);
+        CHECK(ok(call(*s->core, {{"cmd", "bbs_set"}, {"machine_mode", "true"}, {"routing", "true"},
+                                 {"accept", "all"}, {"ack_delay_ms", "0"}})));
+        CHECK(ok(call(*s->core, {{"cmd", "route_set"}, {"service", "mars"}, {"match", "UHW"}, {"route", "ALE WEST"},
+                                 {"ale", "FARONE,FARTWO"}, {"mark_processed", "true"}})));
+        if (standing) {
+            JsonValue prep = parsed(call(*s->core, {{"cmd", "standing_prepare"}, {"mode", "routing"}, {"service", "mars"}}));
+            CHECK(flag(prep, "ok"));
+            s->now = s->now + 2;
+            CHECK(flag(parsed(call(*s->core, {{"cmd", "key_confirm"}, {"prepare_id", str(prep, "prepare_id")},
+                                              {"confirm", "Y"}})), "on"));
+        }
+        CHECK(f.indicate("mars", 13, s5066::unidata_indication(
+                                         0, 13, s5066::kBroadcastAddress, s5066::kNonArqBroadcast, 0, 0,
+                                         "VZCZC\r\nRR UHWTST DE FARSRC #0041 3291200\r\nBT\r\nUNCLAS\r\n"
+                                         "ROUTED, THEN STOPPED\r\nBT\r\nNNNN\r\n")));
+        CHECK(pump_until([&] {
+            auto o = out_to("FARONE");
+            if (!o.empty()) one = o[0].id;
+            return !one.empty();
+        }));
+        // Made is not yet written: a y before that is refused.
+        CHECK(wait_for([&] { return s->state(one) == "written"; }, 10000));
+    }
+    ~RoutedCopy() {
+        s.reset();
+        f.stop();
+    }
+    std::vector<Message> out_to(const std::string& dst) {
+        std::vector<Message> o;
+        for (auto& m : s->core->list(1000))
+            if (m.direction == "out" && m.dst == dst) o.push_back(m);
+        return o;
+    }
+    JsonValue row() {
+        JsonValue r = parsed(call(*s->core, {{"cmd", "route_list"}}));
+        const JsonValue* rows = r.get("routed");
+        return rows && rows->is_array() && !rows->arr.empty() ? rows->arr[0] : JsonValue();
+    }
+    bool pump_until(const std::function<bool()>& cond, int ms = 5000) {
+        return wait_for([&] {
+            engine->pump();
+            return cond();
+        }, ms);
+    }
+    void pump_a_while() {
+        for (int i = 0; i < 20; ++i) {
+            engine->pump();
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+    // The operator's y on the copy, and the operator's cancel while the controller has it.
+    void y() {
+        const size_t n = f.count_reqs();
+        CHECK(flag(s->y(one), "asked"));
+        CHECK(wait_for([&] { return f.count_reqs() == n + 1; }, 5000));
+    }
+    void refused_cancel(const std::string& by = "the operator") {
+        std::string why;
+        CHECK(!s->core->cancel(one, &why, by) && s->state(one) == "written");
+        CHECK(has(why, "is already with the transmitter and can be on the air"));
+    }
+    // The first address's ack frame for the copy.
+    void ack() {
+        Frame x;
+        x.type = FrameType::Ack;
+        x.id = one;
+        x.src = "FARONE";
+        x.dst = "AAA";
+        x.prec = 'R';
+        CHECK(f.indicate("mars", 13, s5066::unidata_indication(0, 13, s5066::kBroadcastAddress,
+                                                               s5066::kNonArqBroadcast, 0, 0, encode(x))));
+    }
+    void fails() {
+        CHECK(f.answer_one(false));
+        CHECK(wait_for([&] { return s->state(one) == "failed"; }, 5000));
+    }
+    // Rows of the stop mark in the store, read on a connection of its own.
+    int marks(const std::string& where = "value = 1") {
+        sqlite3* db = nullptr;
+        CHECK(sqlite3_open((s->dir / "AAA.db").string().c_str(), &db) == SQLITE_OK);
+        sqlite3_busy_timeout(db, 5000);
+        int n = -1;
+        const std::string sql = "SELECT count(*) FROM meta WHERE key LIKE 'flag:stop_asked:%' AND " + where;
+        CHECK(sqlite3_exec(db, sql.c_str(), [](void* p, int, char** v, char**) {
+                  *static_cast<int*>(p) = std::atoi(v[0]);
+                  return 0;
+              }, &n, nullptr) == SQLITE_OK);
+        sqlite3_close(db);
+        return n;
+    }
+};
+
+static void refused_cancel_stops(const fs::path& base) {
+    // ---- no operator cancel: the next address is called. The BBS's own cancel,
+    //      refused the same way, leaves no mark, and an ordinary requeue writes none.
+    {
+        RoutedCopy r(base, "N0", false);
+        r.y();
+        r.refused_cancel("the BBS, calling the rule's next ALE address");
+        CHECK(r.marks("1") == 0);
+        r.fails();
+        CHECK(r.pump_until([&] { return r.out_to("FARTWO").size() == 1; }));
+        std::string err;
+        CHECK(r.s->core->requeue(r.one, &err));
+        CHECK(r.marks("1") == 0);
+    }
+
+    // ---- refused cancel: the mark is committed. The operator's requeue ends it,
+    //      and when the copy fails again the next address is called.
+    {
+        RoutedCopy r(base, "N1", false);
+        r.y();
+        r.refused_cancel();
+        CHECK(r.marks() == 1);
+        r.fails();
+        r.pump_a_while();
+        CHECK(r.out_to("FARTWO").empty());
+        std::string err;
+        CHECK(r.s->core->requeue(r.one, &err));
+        CHECK(r.marks() == 0);
+        CHECK(wait_for([&] { return r.s->state(r.one) == "written"; }, 5000));
+        r.y();
+        r.fails();
+        CHECK(r.pump_until([&] { return r.out_to("FARTWO").size() == 1; }));
+    }
+
+    // ---- refused cancel, and the message then goes out well: the record is what it
+    //      is with no cancel (acknowledged, acknowledged late, receipted by the next
+    //      hop), and nothing new goes to any address. Green before the repair too.
+    for (const std::string how : {"ack", "late", "receipt"}) {
+        std::string seen[2];
+        for (const bool cancel : {false, true}) {
+            RoutedCopy r(base, "E" + how + (cancel ? "1" : "0"), false, how == "late" ? 1 : 600);
+            r.y();
+            if (cancel) r.refused_cancel();
+            CHECK(r.f.answer_one(true));
+            if (how == "late") {
+                // No ack in time: the core writes it again for a y, or (the mark, second
+                // commit) leaves it unacked. The BBS is not pumped before the ack comes.
+                CHECK(wait_for([&] { return has(r.s->events_text(), "sent, waiting for ack"); }, 5000));
+                CHECK(wait_for([&] { return r.s->state(r.one) != "sent"; }, 10000));
+            } else {
+                CHECK(wait_for([&] { return r.s->state(r.one) == "sent"; }, 5000));
+            }
+            if (how == "receipt") {
+                // The receipt's row as the core keeps a match (test_receipt_back has the matching).
+                sqlite3* db = nullptr;
+                CHECK(sqlite3_open((r.s->dir / "AAA.db").string().c_str(), &db) == SQLITE_OK);
+                sqlite3_busy_timeout(db, 5000);
+                const std::string sql = "INSERT INTO out_receipts (out_id, receipt_msg_id, by, at) VALUES ('" + r.one +
+                                        "', 'CHAT-TESTRCPT', 'FARONE', 1)";
+                CHECK(sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+                sqlite3_close(db);
+            } else {
+                r.ack();
+                CHECK(wait_for([&] { return r.s->state(r.one) == "acked"; }, 5000));
+            }
+            r.pump_a_while();
+            CHECK(r.out_to("FARTWO").empty() && r.out_to("FARONE").size() == 1 && r.f.count_reqs() == 1);
+            const JsonValue view = parsed(call(*r.s->core, {{"cmd", "get"}, {"id", r.one}}));
+            const JsonValue* rows = view.get("messages");
+            CHECK(rows && rows->is_array() && rows->arr.size() == 1);
+            seen[cancel] = r.s->state(r.one) + " / " +
+                           (rows && !rows->arr.empty() ? str(rows->arr[0], "delivery_state") : "") + " / " +
+                           str(r.row(), "state") + " / " + str(r.row(), "why");
+        }
+        CHECK(seen[0] == seen[1]);
+        std::cout << "  " << how << ": no cancel [" << seen[0] << "], refused cancel [" << seen[1] << "]\n";
+    }
+
+    // ---- a row due again (the gate shut) whose copy is marked is not sent
+    {
+        RoutedCopy r(base, "N3", false);
+        r.y();
+        CHECK(ok(call(*r.s->core, {{"cmd", "bbs_set"}, {"routing", "false"}})));
+        r.fails();
+        r.pump_a_while();
+        CHECK(str(r.row(), "state") == "due" && str(r.row(), "out_id") == r.one);
+        // The rule marks the received message processed: a due row keeps that.
+        CHECK(flag(r.row(), "processed"));
+        std::string err;
+        CHECK(r.s->core->requeue(r.one, &err));
+        CHECK(wait_for([&] { return r.s->state(r.one) == "written"; }, 5000));
+        r.y();
+        r.refused_cancel();
+        CHECK(ok(call(*r.s->core, {{"cmd", "bbs_set"}, {"routing", "true"}})));
+        r.pump_a_while();
+        CHECK(r.out_to("FARTWO").empty() && r.f.count_reqs() == 2);
+        CHECK(str(r.row(), "state") == "queued" && str(r.row(), "out_id") == r.one && num(r.row(), "ale_pos") == 0);
+        CHECK(flag(r.row(), "processed"));
+    }
+}
+
+// A copy under the standing routing grant gets no ack (Core::no_ack): marked, it
+// is not written again by itself. The control, not cancelled, is.
+static void refused_cancel_no_ack(const fs::path& base) {
+    for (const bool cancel : {false, true}) {
+        RoutedCopy r(base, cancel ? "A1" : "A0", true, 1);
+        CHECK(wait_for([&] { return r.f.count_reqs() == 1; }, 5000));
+        if (cancel) r.refused_cancel();
+        CHECK(r.f.answer_one(true));
+        if (!cancel) {
+            CHECK(wait_for([&] { return r.f.count_reqs() == 2; }, 10000));
+            continue;
+        }
+        CHECK(wait_for([&] { return r.s->state(r.one) == "unacked" || r.f.count_reqs() > 1; }, 10000));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        CHECK(r.s->state(r.one) == "unacked" && r.f.count_reqs() == 1);
+        // A late ack is still recorded.
+        r.ack();
+        CHECK(wait_for([&] { return r.s->state(r.one) == "acked"; }, 5000));
+    }
+}
+
+// An unacked copy goes again when its station is heard (Core::heard): marked, it
+// does not. The control, not cancelled, does.
+static void refused_cancel_heard(const fs::path& base) {
+    for (const bool cancel : {false, true}) {
+        RoutedCopy r(base, cancel ? "H1" : "H0", true, 1);
+        CHECK(wait_for([&] { return r.f.count_reqs() == 1; }, 5000));
+        if (cancel) r.refused_cancel();
+        // Each send is keyed and none is acked, until it stands unacked.
+        size_t sends = 0;
+        CHECK(wait_for([&] {
+            if (r.f.count_reqs() > sends && r.f.answer_one(true)) ++sends;
+            return r.s->state(r.one) == "unacked";
+        }, 30000));
+        const size_t before = r.f.count_reqs();
+        Frame x;
+        x.type = FrameType::Msg;
+        x.id = "FARONE-1";
+        x.src = "FARONE";
+        x.dst = "AAA";
+        x.prec = 'R';
+        x.body = "HEARD AGAIN";
+        CHECK(r.f.indicate("mars", 13, s5066::unidata_indication(0, 13, s5066::kBroadcastAddress,
+                                                                 s5066::kNonArqBroadcast, 0, 0, encode(x))));
+        CHECK(wait_for([&] { return r.s->core->get("FARONE-1").has_value(); }, 5000));
+        if (!cancel) {
+            CHECK(wait_for([&] { return r.f.count_reqs() > before; }, 10000));
+            continue;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        CHECK(r.s->state(r.one) == "unacked" && r.f.count_reqs() == before);
+    }
+}
+
+// The controller was not reached (unclaim_key, as the standing send's reply
+// does): the message stands written, and the standing grant offers it again.
+// Marked, it is not keyed. The control, not cancelled, is.
+static void refused_cancel_standing(const fs::path& base) {
+    for (const bool cancel : {false, true}) {
+        RoutedCopy r(base, cancel ? "K1" : "K0", true);
+        CHECK(wait_for([&] { return r.f.count_reqs() == 1; }, 5000));
+        if (cancel) r.refused_cancel();
+        sqlite3* db = nullptr;
+        CHECK(sqlite3_open((r.s->dir / "AAA.db").string().c_str(), &db) == SQLITE_OK);
+        sqlite3_busy_timeout(db, 5000);
+        const auto column = [&](const std::string& name) {
+            std::string v;
+            const std::string sql = "SELECT " + name + " FROM messages WHERE id = '" + r.one + "'";
+            CHECK(sqlite3_exec(db, sql.c_str(), [](void* p, int, char** x, char**) {
+                      *static_cast<std::string*>(p) = x[0] ? x[0] : "";
+                      return 0;
+                  }, &v, nullptr) == SQLITE_OK);
+            return v;
+        };
+        KeyItem it;
+        it.msg_id = r.one;
+        it.burst = column("burst");
+        r.s->core->unclaim_key(it);
+        if (!cancel) {
+            CHECK(wait_for([&] { return column("key_asked") == "1" || r.s->state(r.one) != "written"; }, 10000));
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+            CHECK(column("key_asked") == "0" && r.s->state(r.one) == "written");
+        }
+        sqlite3_close(db);
+    }
+}
+
 int main() {
     // A short directory: a Unix socket path holds at most 107 bytes.
     const fs::path base = fs::temp_directory_path() / ("sis" + std::to_string(::getpid()));
@@ -1009,6 +1342,38 @@ int main() {
         CHECK(m && has(m->last_error, "not keyed: refused: channel P1: passband outside the data segments"));
         CHECK(!s.in_outbox(rj_burst));  // a reject is final too
 
+        // ---- a frame cut ON THE AIR is not "not keyed": a part of it went out.
+        // The reasons are the controller's own, for a gale-key radio and for a
+        // radio head. The message is failed, so only a requeue sends it again.
+        {
+            const std::string was = f.reject_why;
+            const std::vector<std::pair<std::string, std::string>> cuts = {
+                {"stopped on the air", "cut: EMCON is on"},
+                {"stopped on the air",
+                 "cut on the air: EMCON is on. Part or all of the frame may have gone out. PTT is off (the Pi's pin "
+                 "reads low)."},
+                {"stopped on the air", "cut: playback deadline 30 s"},
+                {"stopped on the air", "keyed, then cut short: cut: EMCON is on"},
+                {"may have gone out", "EMCON is on: not known, may have gone out. This radio sends nothing now."},
+                {"keyed with a fault", "keyed, then: PTT off is not proved"},
+                {"not keyed", "EMCON is on: the frame was stopped before PTT on, and nothing was keyed"},
+                // The controller's own 5066 link: the core did not ask for ARQ.
+                {"not keyed", "not delivered: this station did not transmit: the radio was not free"},
+                {"may have gone out", "not delivered: this station has no confirmed transmission: no key result"},
+                {"ARQ delivery failed", "not delivered: the far station's node did not respond"}};
+            int n = 0;
+            for (const auto& [words, why] : cuts) {
+                f.reject_why = why;
+                const std::string cut = s.written("FARSTN", "CUT " + std::to_string(++n) + " " + words);
+                CHECK(flag(s.y(cut), "asked"));
+                CHECK(wait_for([&] { return s.state(cut) == "failed"; }, 5000));
+                const auto got = s.core->get(cut);
+                CHECK(got && has(got->last_error, words + ": ") && has(got->last_error, why.substr(0, 30)));
+                if (words != "not keyed") CHECK(got && !has(got->last_error, "not keyed"));
+            }
+            f.reject_why = was;
+        }
+
         // ---- the status strip's usage counts the controller's keys: two keyed
         //      (one in each service), the refused one not.
         {
@@ -1072,6 +1437,83 @@ int main() {
         check_mode("LABEL", true);
         check_mode("REPLY", true);
         check_mode("ABSENT", false);  // only listed on another service
+
+        // ---- the recipient (mARScom-web #11): told to the controller with every send
+        auto told = [&] {
+            std::lock_guard<std::mutex> g(f.mu);
+            for (auto j = f.json.rbegin(); j != f.json.rend(); ++j)
+                if (str(*j, "cmd") == "sis_payload_mode") return str(*j, "arq_peer") + "/" + str(*j, "recipient");
+            return std::string("no metadata");
+        };
+        CHECK(told() == "/ABSENT");
+        check_mode("REPLY", true);
+        CHECK(told() == "REPLY/REPLY");
+        // An older controller does not repeat it, and would send on its link: not handed down
+        // while a link to another station is up. The message stays, for a later y.
+        for (const bool needs_modes : {false, true}) {
+            {
+                std::lock_guard<std::mutex> g(f.mu);
+                f.repeats_recipient = false;
+                f.needs_modes = needs_modes;
+            }
+            check_mode("REPLY", true);
+            const size_t n = f.count_reqs();
+            const std::string el = s.written("ABSENT", "ANOTHER STATION", "amateur");
+            const JsonValue no = s.y(el);
+            CHECK(!flag(no, "ok") && has(str(no, "error"), "End that link, then send the message again"));
+            CHECK(f.count_reqs() == n && s.state(el) == "written");
+            CHECK(wait_for([&] { return s.link->bound("amateur", false); }, 5000));
+            {
+                std::lock_guard<std::mutex> g(f.mu);
+                f.linked = R"([{"service":"mars","to":"peer","arq":true}])";
+            }
+            s.y(el);  // its link is ended: the same message goes now
+            CHECK(wait_for([&] { return f.count_reqs() == n + 1; }, 5000));
+            CHECK(f.req(n).p.service.tx_mode == s5066::kNonArqBroadcast);
+            CHECK(f.answer_one(true));
+            CHECK(wait_for([&] { return s.state(el) == "sent"; }, 5000));
+            std::lock_guard<std::mutex> g(f.mu);
+            f.repeats_recipient = true;
+            f.needs_modes = false;
+            f.linked = R"([{"service":"amateur","to":"label","addresses":["label","rEpLy"],"arq":true}])";
+        }
+        // An older controller, and EMCON comes while the core reads its links: nothing is handed down.
+        {
+            const std::string em = s.written("ABSENT", "EMCON DURING THE READ", "amateur");
+            const size_t n = f.count_reqs();
+            {
+                std::lock_guard<std::mutex> g(f.mu);
+                f.repeats_recipient = false;
+                f.linked = "[]";
+                f.after_metadata = [&] { s.gk->drop_for_emcon(); };
+            }
+            const JsonValue no = s.y(em);
+            CHECK(!flag(no, "ok") && has(str(no, "error"), "EMCON was switched on after this question"));
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            CHECK(f.count_reqs() == n && s.state(em) == "written");
+            std::string why;
+            CHECK(s.core->cancel(em, &why));
+            CHECK(wait_for([&] { return s.link->bound("amateur", false); }, 5000));
+            std::lock_guard<std::mutex> g(f.mu);
+            f.repeats_recipient = true;
+        }
+        // The controller sent a non-ARQ request on its link by itself: shown as the link gives it.
+        {
+            const size_t n = f.count_reqs();
+            const std::string pr = s.written("ABSENT", "PROMOTED", "amateur");
+            s.y(pr);
+            CHECK(wait_for([&] { return f.count_reqs() == n + 1; }, 5000));
+            const auto sent = f.req(n);
+            CHECK(sent.p.service.tx_mode == s5066::kNonArqBroadcast);
+            {
+                std::lock_guard<std::mutex> g(f.mu);
+                f.promote = true;
+            }
+            CHECK(f.answer_one(true));
+            CHECK(wait_for([&] { return s.state(pr) == "delivered"; }, 5000));
+            std::lock_guard<std::mutex> g(f.mu);
+            f.promote = false;
+        }
         {
             std::lock_guard<std::mutex> g(f.mu);
             f.linked = "[]";
@@ -1137,6 +1579,80 @@ int main() {
         CHECK(f.count_reqs() == before + 1);
         CHECK(has(s.events_text(), "on P2"));
 
+        // ---- the channel moves while the y waits for the store: re-asked too
+        {
+            const std::string mw = s.written("FARSTN", "CHANNEL MOVES IN THE WAIT");
+            JsonValue p = parsed(call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", mw}}));
+            const std::string was = str(sub(p, "confirm"), "channel");
+            const std::string to = was == "P2" ? "P1" : "P2";
+            const size_t at = f.count_reqs();
+            s.now = s.now + 2;
+            sqlite3* db = nullptr;
+            CHECK(sqlite3_open(s.core->db_path().c_str(), &db) == SQLITE_OK);
+            sqlite3_busy_timeout(db, 60000);
+            CHECK(sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+            JsonValue r;
+            std::thread t([&] {
+                r = parsed(call(*s.core, {{"cmd", "key_confirm"}, {"prepare_id", str(p, "prepare_id")}, {"confirm", "Y"}}));
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            {
+                std::lock_guard<std::mutex> g(f.mu);
+                f.send_channel["mars"] = to;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            CHECK(sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK);
+            sqlite3_close(db);
+            t.join();
+            CHECK(flag(r, "ok") && r.get("asked") && !flag(r, "asked"));
+            CHECK(str(r, "channel") == to && str(r, "channel_was") == was);
+            CHECK(f.count_reqs() == at && s.state(mw) == "written");
+            std::string why;
+            CHECK(ok(call(*s.core, {{"cmd", "key_cancel"}, {"prepare_id", str(r, "prepare_id")}})));
+            CHECK(s.core->cancel(mw, &why));
+            std::lock_guard<std::mutex> g(f.mu);
+            f.send_channel["mars"] = was;
+        }
+
+        // ---- an n or an EMCON during the status read that shows the move: no new question
+        for (const bool by_emcon : {false, true}) {
+            const std::string mq = s.written("FARSTN", by_emcon ? "EMCON IN THE READ" : "N IN THE READ");
+            JsonValue p = parsed(call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", mq}}));
+            const std::string id = str(p, "prepare_id");
+            const std::string was = str(sub(p, "confirm"), "channel");
+            const std::string to = was == "P2" ? "P1" : "P2";
+            const size_t at = f.count_reqs();
+            s.now = s.now + 2;
+            sqlite3* db = nullptr;
+            CHECK(sqlite3_open(s.core->db_path().c_str(), &db) == SQLITE_OK);
+            sqlite3_busy_timeout(db, 60000);
+            CHECK(sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+            JsonValue r;
+            std::thread t([&] {
+                r = parsed(call(*s.core, {{"cmd", "key_confirm"}, {"prepare_id", id}, {"confirm", "Y"}}));
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            {
+                std::lock_guard<std::mutex> g(f.mu);
+                f.on_status = [&] {
+                    if (by_emcon) s.gk->drop_for_emcon();
+                    else s.gk->cancel(id);
+                    std::lock_guard<std::mutex> h(f.mu);
+                    f.send_channel["mars"] = to;
+                };
+            }
+            t.join();
+            CHECK(sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr) == SQLITE_OK);
+            sqlite3_close(db);
+            CHECK(!flag(r, "ok") && str(r, "prepare_id").empty());
+            CHECK(has(str(r, "error"), by_emcon ? "EMCON was switched on after this question" : "no such y dialog held"));
+            CHECK(s.gk->held() == 0 && f.count_reqs() == at && s.state(mq) == "written");
+            std::string why;
+            CHECK(s.core->cancel(mq, &why));
+            std::lock_guard<std::mutex> g(f.mu);
+            f.send_channel["mars"] = was;
+        }
+
         // ---- the frame changes after the y's check: the changed bytes are never submitted
         {
             const std::string sw = s.written("FARSTN", "VERIFIED BYTES");
@@ -1171,9 +1687,23 @@ int main() {
         const std::string nc = s.written("FARSTN", "NO CHANNEL");
         std::string rep = call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", nc}});
         CHECK(!ok(rep) && has(str(parsed(rep), "error"), "no channel for service mars"));
+        // A station with no transmitter says that first (web#67). It refuses the same message;
+        // a controller that says a radio, or does not say, keeps the words.
+        for (const std::optional<bool> none : {std::optional<bool>(true), std::optional<bool>(false),
+                                               std::optional<bool>()}) {
+            {
+                std::lock_guard<std::mutex> g(f.mu);
+                f.no_radio = none;
+            }
+            rep = call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", nc}});
+            const std::string lead = none.value_or(false) ? "this station has no transmitter; " : "";
+            CHECK(!ok(rep) &&
+                  str(parsed(rep), "error") == "not prepared: " + lead + "no channel for service mars (no park)");
+        }
         {
             std::lock_guard<std::mutex> g(f.mu);
             f.send_channel["mars"] = "P1";
+            f.no_radio.reset();
         }
 
         const auto net = parsed(call(*s.core, {{"cmd", "net_open"}, {"name", "BENCH NET"}, {"channel", "P1"}}));
@@ -1486,6 +2016,139 @@ int main() {
         CHECK(wait_for([&] { return s.state(a) == "sent"; }, 3000));
         CHECK(s.core->get(a)->sends == 1 && s.link->outstanding() == 0);
         f.stop();
+    }
+
+    // ---- cancelled while the controller had it, then the result is unknown: it stays
+    //      cancelled, so the BBS does not send a new copy to the rule's next address
+    {
+        FakeController f;
+        f.dir = base;
+        f.mode = "hold";
+        f.start({"mars", "amateur"});
+        Station s(base / "CU", base, [](SisLinkConfig& c) { c.settle_retry_ms = 60000; });
+        CHECK(wait_for([&] { return s.link->bound("mars", false); }, 5000));
+        bbs::Engine& engine = bbs::engine(*s.core);
+        CHECK(ok(call(*s.core, {{"cmd", "route_set"}, {"service", "mars"}, {"match", "UHW"}, {"route", "ALE WEST"},
+                                {"ale", "FARSTN,FARTWO"}})));
+        const std::string m = s.written("FARSTN", "ROUTED, CANCELLED, RESULT UNKNOWN");
+        const auto routed = [&] {
+            JsonValue r = parsed(call(*s.core, {{"cmd", "route_list"}}));
+            const JsonValue* rows = r.get("routed");
+            return rows && rows->is_array() && !rows->arr.empty() ? rows->arr[0] : JsonValue();
+        };
+        {
+            // The BBS row of a routed message whose copy to the first address is this one.
+            sqlite3* db = nullptr;
+            CHECK(sqlite3_open((s.dir / "AAA.db").string().c_str(), &db) == SQLITE_OK);
+            sqlite3_busy_timeout(db, 5000);
+            const std::string sql =
+                "INSERT INTO bbs_routed (msg_id, rule, state, out_id, due, at) SELECT 'ROUTED-1', id, 'queued', '" + m +
+                "', 0, 0 FROM bbs_rule LIMIT 1";
+            CHECK(sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+            CHECK(sqlite3_changes(db) == 1);
+            sqlite3_close(db);
+        }
+        s.core->set_cancel_wait(0);
+        CHECK(flag(s.y(m), "asked"));
+        CHECK(wait_for([&] { return f.count_reqs() == 1; }, 5000));
+        CHECK(ok(call(*s.core, {{"cmd", "cancel"}, {"id", m}})) && s.state(m) == "cancelled");
+        CHECK(wait_for([&] { return has(s.events_text(), "it stays cancelled: result unknown"); }, 10000));
+        engine.pump();
+        CHECK(s.state(m) == "cancelled");
+        CHECK(has(s.core->get(m)->last_error, "cancelled by ") && has(s.core->get(m)->last_error, kSisResultUnknown));
+        CHECK(str(routed(), "state") == "queued" && num(routed(), "ale_pos") == 0);
+        CHECK(!has(s.events_text(), "calling FARTWO"));
+        CHECK(s.core->list(100).size() == 1 && f.count_reqs() == 1);  // no new copy, nothing handed down again
+        // The answer comes late and says keyed: it is shown as sent, and the note is gone.
+        CHECK(f.answer_one(true));
+        CHECK(wait_for([&] { return s.state(m) == "sent"; }, 3000));
+        CHECK(!has(s.core->get(m)->last_error, kSisResultUnknown));
+        f.stop();
+    }
+
+    // ---- the result of a cancelled message comes after all: it stays cancelled, and says
+    //      when it can have gone on the air
+    {
+        FakeController f;
+        f.dir = base;
+        f.mode = "hold";
+        f.start({"mars", "amateur"});
+        Station s(base / "CR", base, [](SisLinkConfig& c) { c.settle_retry_ms = 60000; });
+        CHECK(wait_for([&] { return s.link->bound("mars", false); }, 5000));
+        s.core->set_cancel_wait(0);
+        const auto cancelled = [&](const std::string& body) {
+            const std::string m = s.written("FARSTN", body);
+            const size_t n = f.count_reqs();
+            CHECK(flag(s.y(m), "asked"));
+            CHECK(wait_for([&] { return f.count_reqs() == n + 1; }, 5000));
+            std::string why;
+            CHECK(s.core->cancel(m, &why) && s.state(m) == "cancelled");
+            return m;
+        };
+        const auto said = [&](const std::string& m) { return s.core->get(m)->last_error; };
+        const std::vector<std::pair<std::string, std::string>> on_air = {
+            {"stopped on the air", "cut: EMCON is on"},
+            {"may have gone out", "EMCON is on: not known, may have gone out. This radio sends nothing now."},
+            {"keyed with a fault", "keyed, then: PTT off is not proved"},
+            {"ARQ delivery failed", "not delivered: the far station's node did not respond"}};
+        for (const auto& [words, why] : on_air) {
+            const std::string m = cancelled("CANCELLED, THEN " + words);
+            f.reject_why = why;
+            CHECK(f.answer_one(false));
+            CHECK(wait_for([&] { return has(said(m), words + ": "); }, 5000));
+            CHECK(s.state(m) == "cancelled" && has(said(m), "cancelled by ") && has(said(m), why.substr(0, 30)));
+        }
+        // Unknown first, then "not keyed": the note that the result is unknown goes.
+        const std::string m = cancelled("CANCELLED, UNKNOWN, THEN NOT KEYED");
+        CHECK(wait_for([&] { return has(said(m), kSisResultUnknown); }, 10000));
+        f.reject_why = "EMCON is on: the frame was stopped before PTT on, and nothing was keyed";
+        CHECK(f.answer_one(false));
+        CHECK(wait_for([&] { return !has(said(m), kSisResultUnknown); }, 5000));
+        CHECK(s.state(m) == "cancelled" && has(said(m), "cancelled by ") && !has(said(m), "not keyed"));
+        f.stop();
+    }
+
+    // ---- cancel is refused as long as the controller can still hold the message, not for
+    //      300 s; with no controller after a restart it is accepted at that limit
+    {
+        // The station controller's own times: 600 + 270 + 270 + 10 = 1150 s.
+        const auto real_times = [](SisLinkConfig& c) {
+            c.ttl_seconds = 600;
+            c.answer_grace_s = 270;
+            c.settle_wait_s = 270;
+            c.settle_retry_ms = 60000;
+        };
+        std::string lost;
+        {
+            FakeController f;
+            f.dir = base;
+            f.mode = "hold";
+            f.start({"mars", "amateur"});
+            Station s(base / "CW", base, real_times);
+            CHECK(wait_for([&] { return s.link->bound("mars", false); }, 5000));
+            const std::string m = s.written("FARSTN", "HELD BY THE CONTROLLER");
+            CHECK(flag(s.y(m), "asked"));
+            CHECK(wait_for([&] { return f.count_reqs() == 1; }, 5000));
+            s.core->age_handed(m, 301);
+            std::string why;
+            CHECK(!s.core->cancel(m, &why) && s.state(m) == "written");
+            CHECK(has(why, "If no result comes in 20 minutes, cancel it again."));
+            CHECK(f.answer_one(false));
+            CHECK(wait_for([&] { return s.state(m) == "failed"; }, 5000));
+            CHECK(s.core->cancel(m, &why) && s.state(m) == "cancelled");
+            lost = s.written("FARSTN", "HANDED DOWN, THEN THE CORE STOPPED");
+            CHECK(flag(s.y(lost), "asked"));
+            CHECK(wait_for([&] { return f.count_reqs() == 2; }, 5000));
+            f.stop();
+        }
+        Station s(base / "CW", base, real_times);
+        CHECK(s.state(lost) == "written");
+        s.core->age_handed(lost, 1149);
+        std::string why;
+        CHECK(!s.core->cancel(lost, &why) && s.state(lost) == "written");
+        s.core->age_handed(lost, 2);
+        CHECK(s.core->cancel(lost, &why) && s.state(lost) == "cancelled");
+        CHECK(has(s.events_text(), "no result came, so it may have been transmitted"));
     }
 
     // ---- the bound MTU governs: a controller binding 1024 refuses 1500 bytes before the y
@@ -1825,7 +2488,8 @@ int main() {
         CHECK(!radio_checkin(net_id));
         f.set_delivered(4, "BOOT-1", 1);
         CHECK(settled(dec_id(a)));
-        CHECK(radio_checkin(net_id));
+        // The core writes the reception first and checks the station in after it.
+        CHECK(wait_for([&] { return radio_checkin(net_id); }, 6000));
         CHECK(!radio_checkin(other_id));
         JsonValue ra = rec(dec_id(a));
         CHECK(str(ra, "report") == "controller" && !ra.get("why"));
@@ -2537,7 +3201,38 @@ int main() {
         std::string rep = call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", id}});
         CHECK(!ok(rep) && has(str(parsed(rep), "error"), "not prepared"));
         CHECK(s.state(id) == "written");
+        // The operator reads plain words and no path (mARScom-web#67).
+        const std::string said = "no station controller answers for the amateur service: ";
+        // A limit of their own: wait_for gives an hour, and a text that never comes
+        // must fail the run soon, with its words.
+        auto said_soon = [&](const std::string& text) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            while (!has(s.events_text(), text) && std::chrono::steady_clock::now() < until)
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            return has(s.events_text(), text);
+        };
+        CHECK(said_soon(said + "your messages in it are not sent until one does"));
+        CHECK(said_soon("service: nothing automatic is sent in it until one does"));
+        CHECK(!has(s.events_text(), empty.string()));
+        SisSend send;
+        send.service = "amateur";
+        std::string why;
+        CHECK(!s.link->submit(send, &why));
+        CHECK(why == said + "this message is not sent");
+        send.service = "mars";
+        send.automatic = true;
+        CHECK(!s.link->submit(send, &why));
+        CHECK(why == "no station controller answers for the mars service: nothing automatic is sent in it");
+        // The name comes from outside: the link has no service tables of its own.
+        s.link->set_shown([](const std::string&) { return std::string("SHOWN"); });
+        CHECK(!s.link->submit(send, &why));
+        CHECK(why == "no station controller answers for the SHOWN service: nothing automatic is sent in it");
     }
+
+    refused_cancel_stops(base);
+    refused_cancel_no_ack(base);
+    refused_cancel_heard(base);
+    refused_cancel_standing(base);
 
     fs::remove_all(base);
     return check::report("test_sis_controller");

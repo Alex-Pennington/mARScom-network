@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -423,6 +424,11 @@ const SisControllerLink::Conn* SisControllerLink::find(const std::string& servic
     return nullptr;
 }
 
+void SisControllerLink::set_shown(std::function<std::string(const std::string&)> f) {
+    std::lock_guard<std::mutex> g(mu_);
+    shown_ = std::move(f);
+}
+
 bool SisControllerLink::has(const std::string& service, bool automatic) const {
     std::lock_guard<std::mutex> g(mu_);
     return find(service, automatic) != nullptr;
@@ -486,8 +492,9 @@ bool SisControllerLink::submit(const SisSend& s, std::string* why, const ModeMet
         return fail("no SIS " + sender_name(s.automatic) + " for the " + s.service + " service (" +
                     (s.automatic ? "it has no automatic modes" : "its table does not transmit") + ")");
     if (!c->bound || c->fd < 0)
-        return fail("the station controller isn't bound for " + s.service + " on SAP " + std::to_string(c->sap) +
-                    " (" + path_for(s.service) + ")");
+        return fail((c->answers ? "the station controller is not ready for the " : "no station controller answers for the ") +
+                    shown_(s.service) + " service: " +
+                    (s.automatic ? "nothing automatic is sent in it" : "this message is not sent"));
     if (s.frame.size() > c->mtu)
         return fail("too long for one burst: " + std::to_string(s.frame.size()) +
                     " bytes, the station controller takes " + std::to_string(c->mtu));
@@ -499,7 +506,7 @@ bool SisControllerLink::submit(const SisSend& s, std::string* why, const ModeMet
                                                    controller_service_type(s.arq), cfg_.ttl_seconds, s.frame);
     // Publish the mode immediately before its U_PDU, holding the connection
     // lock so another submission cannot interleave with the pair.
-    if (s.automatic || c->mode_metadata || !s.payload_mode.empty() || !s.arq_peer.empty()) {
+    if (s.automatic || c->mode_metadata || !s.payload_mode.empty() || !s.arq_peer.empty() || !s.to.empty()) {
         if (!metadata) return fail("no payload mode metadata transport");
         if (!metadata(c->sap, why)) {
             // A lost control reply may leave a registration at the controller.
@@ -539,10 +546,16 @@ void SisControllerLink::open(Conn& c, std::vector<std::string>& notes) {
     if (fd < 0) return;
     a.sun_family = AF_UNIX;
     std::memcpy(a.sun_path, path.c_str(), path.size());
-    if (::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
+    c.answers = ::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == 0;
+    if (!c.answers) {
         ::close(fd);
-        said("SIS " + c.service + " SAP " + std::to_string(c.sap) + ": the station controller isn't answering on " +
-             path + "; nothing of " + c.service + " is handed down until it is");
+        const std::string w = "no station controller answers for the " + shown_(c.service) + " service: " +
+                              (c.automatic ? "nothing automatic is sent in it" : "your messages in it are not sent") +
+                              " until one does";
+        // The path is for the journal only: the operator reads the note.
+        if (c.told != w)
+            std::fprintf(stderr, "SIS %s SAP %d: nothing answers on %s\n", c.service.c_str(), c.sap, path.c_str());
+        said(w);
         return;
     }
     // A.2.1.1: S_BIND_REQUEST(SAP ID, rank, service type). Rank 0.
