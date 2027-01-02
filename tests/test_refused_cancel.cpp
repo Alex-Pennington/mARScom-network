@@ -743,6 +743,9 @@ struct Routing {
     // (host/delivery.inc:40-49). The copy's id.
     std::string handed_and_refused(bool standing) {
         const std::string one = standing ? copy_to("FARONE") : copy_written("FARONE");
+        // send_routed submits the copy and only then writes the row (host/forwarding.inc:104/110
+        // submit, 133 save), so the row may still be the old one when the copy is seen.
+        SETUP(wait_for([&] { return str(row(), "out_id") == one; }, 5000));
         SETUP(str(row(), "state") == "queued" && num(row(), "ale_pos") == 0 && str(row(), "out_id") == one);
         if (!standing) {
             SETUP(s->state(one) == "written" && f.count_reqs() == 0);
@@ -784,6 +787,8 @@ int main() {
         SETUP(wait_for([&] { return r.f.count_reqs() == 1; }, 5000));
         r.fails(one);
         const std::string two = r.copy_to("FARTWO");
+        // Same order (submit, then the row at host/forwarding.inc:133): wait for the row to name the copy.
+        SETUP(wait_for([&] { return str(r.row(), "out_id") == two; }, 5000));
         CHECK(two != one && num(r.row(), "ale_pos") == 1 && str(r.row(), "out_id") == two);
     });
 
