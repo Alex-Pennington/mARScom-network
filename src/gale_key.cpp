@@ -2230,7 +2230,12 @@ std::string GaleKey::send_channel(const std::string& service, std::string* why) 
                 w = no_frequency(text_of(e, "why"));
                 break;
             }
-    if (why) *why = w.empty() ? "no channel for service " + shown_(service) : w;
+    if (why) {
+        *why = w.empty() ? "no channel for service " + shown_(service) : w;
+        // radio = none: say that first, or the operator reads only a channel fault (web#67).
+        const JsonValue* none = r.ok ? member(r.body, "no_radio") : nullptr;
+        if (none && none->type == JsonValue::Type::Bool && none->b) *why = "this station has no transmitter; " + *why;
+    }
     return "";
 }
 

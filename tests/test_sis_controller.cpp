@@ -127,6 +127,7 @@ struct FakeController {
     // closes after the key: status.last says keyed, and no answer was sent)
     std::string mode = "confirm";
     std::string radio_channel = "P1", radio_service = "mars";  // where the transmitting radio is
+    std::optional<bool> no_radio;                              // status "no_radio"; absent when not set
     std::string reject_why = "refused: channel P1: passband outside the data segments of service mars";
     std::mutex mu;
     std::vector<Bind> binds;
@@ -247,7 +248,9 @@ struct FakeController {
         for (auto& [k, v] : send_channel)
             if (v.empty()) w.field_null(k);
             else w.field(k, v);
-        w.end_object().begin_array("waiting");
+        w.end_object();
+        if (no_radio) w.field("no_radio", *no_radio);
+        w.begin_array("waiting");
         for (auto& [k, v] : send_channel)
             if (v.empty())
                 w.begin_object().field("service", k).field("why", "no channel for service " + k + " (no park)").end_object();
@@ -1374,9 +1377,23 @@ int main() {
         const std::string nc = s.written("FARSTN", "NO CHANNEL");
         std::string rep = call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", nc}});
         CHECK(!ok(rep) && has(str(parsed(rep), "error"), "no channel for service mars"));
+        // A station with no transmitter says that first (web#67). It refuses the same message;
+        // a controller that says a radio, or does not say, keeps the words.
+        for (const std::optional<bool> none : {std::optional<bool>(true), std::optional<bool>(false),
+                                               std::optional<bool>()}) {
+            {
+                std::lock_guard<std::mutex> g(f.mu);
+                f.no_radio = none;
+            }
+            rep = call(*s.core, {{"cmd", "key_prepare"}, {"msg_id", nc}});
+            const std::string lead = none.value_or(false) ? "this station has no transmitter; " : "";
+            CHECK(!ok(rep) &&
+                  str(parsed(rep), "error") == "not prepared: " + lead + "no channel for service mars (no park)");
+        }
         {
             std::lock_guard<std::mutex> g(f.mu);
             f.send_channel["mars"] = "P1";
+            f.no_radio.reset();
         }
 
         const auto net = parsed(call(*s.core, {{"cmd", "net_open"}, {"name", "BENCH NET"}, {"channel", "P1"}}));
