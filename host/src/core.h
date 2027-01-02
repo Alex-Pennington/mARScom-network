@@ -667,13 +667,22 @@ private:
         std::string raw;
         bool orderwire = false;
         std::string world;  // the service of the message it answers ("" none)
-        double at = 0;      // answer_now() at reception (0: no age limit)
+        double at = 0;      // rx_at_ of the message it answers (0: no age limit)
     };
     // Seconds, for the age of an automatic answer: gale-key's clock when there
     // is one, else the steady clock.
     double answer_now();
-    // The answer is older than the sender waits (ack_timeout_s).
+    // The answer is older than ack_timeout_s. The sender's wait has ended then.
+    // It would still accept a later ACK, but we do not send one: nobody expects
+    // an old ACK on the air. The cost: a message that the sender keyed once
+    // stays "unacked" there, although we have it.
     bool answer_too_late(double at);
+    std::string answer_late_why() const;
+    // The time, on answer_now()'s clock, at which the core read the bytes in
+    // hand; for a capture with an end time, that end on the air. A SIS
+    // indication carries no time, so a late one gets its full time again.
+    double rx_at_ = 0, loose_at_ = 0;  // loose_at_: the held text's
+    std::map<std::thread::id, double> pending_age_;  // a capture's age, as pending_late_
     std::deque<Answer> acks_;
     bool sent_with_ack_waiting_ = false;
     std::optional<Frame> on_air_;      // what the modem is sending now
@@ -777,7 +786,7 @@ private:
         std::string dst, world, channel;  // world: the service
         bool queued = false;  // handed to gale-key's thread, not yet claimed
         bool asked = false;   // gale-key was sent its key
-        double at = 0;        // its message's reception, as Answer::at
+        double at = 0;        // as Answer::at
         std::chrono::steady_clock::time_point retry{};  // gale-key wasn't reached: not before
     };
     std::map<std::string, AnswerBurst> answer_bursts_;  // by burst file name

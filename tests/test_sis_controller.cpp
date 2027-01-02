@@ -927,6 +927,33 @@ static void capture_admission(const fs::path& base) {
         CHECK(f.count_reqs() == 1);
     }
     f.stop();
+
+    // ---- the ACK handed to the controller gets only its remaining time as TTL ----
+    {
+        FakeController g;
+        g.dir = base;
+        g.start({"mars", "amateur"});
+        {
+            Station s(base / "ttl", base, [](SisLinkConfig& c) { c.ttl_seconds = 600; }, 120);
+            bound(s);
+            machine(s, "machine");
+            live(g, s, frame("TTL-1", "HOW LONG"));
+            const auto find = [&]() -> std::optional<uint32_t> {
+                for (size_t i = 0; i < g.count_reqs(); ++i) {
+                    const FakeController::Req r = g.req(i);
+                    if (r.sap == 14 && r.p.data.find("TTL-1") != std::string::npos) return r.p.ttl_seconds;
+                }
+                return std::nullopt;
+            };
+            // wait_for waits at least kSlowMs; this fails after 60 s.
+            const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            while (!find() && std::chrono::steady_clock::now() < end)
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            // The clock stands still after the reception: all 120 s are left.
+            CHECK(find() && *find() == 120);
+        }
+        g.stop();
+    }
 }
 
 int main() {

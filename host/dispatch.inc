@@ -131,6 +131,7 @@ void Core::tick() {
         std::chrono::steady_clock::now() - last_loose_ >= std::chrono::seconds(cfg_.loose_quiet_s)) {
         rx_service_ = loose_service_;  // the held text's own service
         rx_sha_ = loose_sha_;          // and its burst's
+        rx_at_ = loose_at_;
         flush_loose();
     }
 
@@ -178,12 +179,13 @@ void Core::tick() {
         // The airtime point: an ACK is an automatic send, so the table of the
         // message it answers must allow it, and so must the station's own.
         std::string why = a.orderwire ? station_refusal(a.f.dst, "ack") : auto_refusal(a.f.dst, a.world, "ack");
-        // The sender has stopped waiting: this answer is not sent.
-        if (answer_too_late(a.at)) why = "too late";
+        // An old ACK is not sent (answer_too_late).
+        const bool late = answer_too_late(a.at);
+        if (late) why = answer_late_why();
         if (!why.empty()) {
             acks_.pop_front();
             sent_with_ack_waiting_ = false;
-            log(a.orderwire ? "" : a.f.id, "not sent to " + a.f.dst + ": " + why);
+            log(a.orderwire ? "" : a.f.id, (late ? "ack to " : "not sent to ") + a.f.dst + ": " + why);
             if (!a.orderwire) store_.frame_ack(a.f.id, "refused", why);
             return;
         }

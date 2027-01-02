@@ -228,7 +228,11 @@ double Core::answer_now() {
 }
 
 bool Core::answer_too_late(double at) {
-    return at > 0 && cfg_.ack_timeout_s > 0 && answer_now() - at > cfg_.ack_timeout_s;
+    return at != 0 && cfg_.ack_timeout_s > 0 && answer_now() - at > cfg_.ack_timeout_s;
+}
+
+std::string Core::answer_late_why() const {
+    return "the ACK waited longer than " + std::to_string(cfg_.ack_timeout_s) + " s (ack-timeout): not sent";
 }
 
 // Caller holds mu_. ACK and orderwire bursts: keyed under standing machine
@@ -250,10 +254,10 @@ void Core::key_answers(bool machine_on) {
         if (why.empty())
             if (Route rt = route_for(a.world, a.dst, a.channel); !rt.ok) why = rt.refusal;
         const bool late = answer_too_late(a.at);
-        if (late) why = "too late";
+        if (late) why = answer_late_why();
         if (!why.empty()) {
             // Never to be keyed: said once, and not held any longer.
-            log(a.about, a.what + " (" + burst + ") not handed to the controller: " + why);
+            log(a.about, a.what + " (" + burst + (late ? "): " : ") not handed to the controller: ") + why);
             store_.frame_ack(a.about, "refused", why);
             key_told_.erase(burst);
             it = answer_bursts_.erase(it);
@@ -266,8 +270,11 @@ void Core::key_answers(bool machine_on) {
         const auto epoch = gk_->machine_epoch(a.world);
         if (!epoch || (a.machine_epoch && a.machine_epoch != epoch)) continue;
         a.queued = true;
+        KeyItem item{a.about, burst, a.world, a.channel, a.dst, false, {}, {}, {}, epoch};
+        // The controller gets only the time that is left as the send's TTL.
+        if (a.at != 0 && cfg_.ack_timeout_s > 0) item.expires_at = a.at + cfg_.ack_timeout_s;
         gk_->key_standing(
-            KeyItem{a.about, burst, a.world, a.channel, a.dst, false, {}, {}, {}, epoch}, "machine",
+            item, "machine",
             [this](const KeyItem& it) {
                 StoreTurn g(*this, Turn::once);
                 if (!g) {

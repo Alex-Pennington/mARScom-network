@@ -2380,6 +2380,15 @@ GaleKeyReply GaleKey::submit_sis(const KeyItem& it, const std::string& standing,
     s.arq = it.transport == "arq" || (it.transport.empty() && linked_arq(it.service, it.to));
     if (s.arq) s.arq_peer = it.to;
     s.to = it.to;
+    if (it.expires_at != 0) {
+        const double left = it.expires_at - now();
+        // The TTL goes in 2 s units, rounded up (Figure A-20), and 0 is no limit.
+        if (left < 2) {
+            r.reason = "no time is left for this ACK";
+            return r;
+        }
+        s.ttl_s = static_cast<uint32_t>(std::min(left, 86400.0)) & ~1u;
+    }
     std::string why;
     const auto metadata = [this, &s, &standing, &it, period](uint8_t sap, std::string* error) {
         JsonWriter w;

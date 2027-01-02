@@ -232,6 +232,7 @@ struct KeyItem {
     std::string transport{};
     std::string required_channel{};
     uint64_t machine_epoch = 0;  // nonzero only for an automatic transport receipt
+    double expires_at = 0;       // GaleKey::now(): an automatic ACK is not sent later (0: no limit)
 };
 
 class SisControllerLink;

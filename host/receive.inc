@@ -48,6 +48,7 @@ bool Core::rx_quiet_piece(const std::string& bytes) {
     rx_service_ = loose_service_ = svc;
     rx_sha_.clear();
     loose_sha_.clear();
+    rx_at_ = loose_at_ = answer_now();
     return true;
 }
 
@@ -92,6 +93,11 @@ void Core::handle_rx(const std::string& bytes, bool from_sis) {
         late = p->second;
         pending_late_.erase(p);
     }
+    double age = 0;
+    if (auto p = pending_age_.find(std::this_thread::get_id()); p != pending_age_.end()) {
+        age = p->second;
+        pending_age_.erase(p);
+    }
     // These bytes' service: their decode's (given on this thread), else the link's.
     std::string svc = cfg_.rx_service;
     if (auto p = pending_service_.find(std::this_thread::get_id()); p != pending_service_.end()) {
@@ -114,11 +120,13 @@ void Core::handle_rx(const std::string& bytes, bool from_sis) {
     if (!loose_.empty() && (loose_service_ != svc || loose_passive_ != passive)) {
         rx_service_ = loose_service_;
         rx_sha_ = loose_sha_;
+        rx_at_ = loose_at_;
         flush_loose();
     }
     loose_passive_ = passive;
     rx_service_ = loose_service_ = svc;
     rx_sha_ = loose_sha_ = sha;
+    rx_at_ = loose_at_ = answer_now() - age;
     // A whole decode begins a new burst. An earlier incremental transfer
     // may have stopped mid-frame and must not consume any of this burst.
     if (!sha.empty())
@@ -294,7 +302,7 @@ void Core::handle_rx(const std::string& bytes, bool from_sis) {
             a.f.type = FrameType::Ack;
             a.f.id = f.id;
             a.world = rx_service_;
-            a.at = answer_now();
+            a.at = rx_at_;
             a.f.src = f.dst;  // the address it was sent to: this station's in that service
             a.f.dst = f.src;
             a.f.prec = f.prec;

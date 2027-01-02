@@ -1867,26 +1867,35 @@ int main() {
         // ---- an ACK older than ack_timeout_s (600 s here) is not keyed ----
         // The controller does not answer, then answers again after the sender
         // has stopped waiting. Only the core's clock moves on; no real wait.
+        // wait_for waits at least kSlowMs; these checks fail after 60 s.
+        const auto soon = [](const std::function<bool()>& cond) {
+            const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            while (!cond() && std::chrono::steady_clock::now() < end)
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            return cond();
+        };
         const int keys = f.count("key");
         f.stop();
         Frame late = in;
         late.id = "FARSTN-7";
         late.body = "AN ACK THAT WAITS";
         hear("late_5000kHz", late, "P1");
-        CHECK(wait_for([&] { return s.core->answer_bursts() == before + 1; }, 10000));
+        CHECK(soon([&] { return s.core->answer_bursts() == before + 1; }));
         std::this_thread::sleep_for(std::chrono::milliseconds(500));  // the key request finds nobody
         s.now = s.now + 601;
         f.start();
-        CHECK(wait_for([&] { return !lines_of(*s.core, "FARSTN-7", "too late").empty() || f.count("key") > keys; },
-                       40000));
+        const auto late_said = [&] {
+            return !lines_of(*s.core, "FARSTN-7", "the ACK waited longer than 600 s (ack-timeout): not sent").empty();
+        };
+        CHECK(soon([&] { return late_said() || f.count("key") > keys; }));
         CHECK(f.count("key") == keys);
-        CHECK(!lines_of(*s.core, "FARSTN-7", "too late").empty());
+        CHECK(late_said());
         CHECK(s.core->answer_bursts() == before);
         // A fresh ACK still goes out.
         late.id = "FARSTN-6";
         late.body = "A FRESH ACK";
         hear("fresh6_5000kHz", late, "P1");
-        CHECK(wait_for([&] { return f.count("key") == keys + 1; }, 10000));
+        CHECK(soon([&] { return f.count("key") == keys + 1; }));
     }
 
     // ---- radio_channel is the controller's report, not a label the core was told

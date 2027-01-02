@@ -377,6 +377,43 @@ static void late_decode(const fs::path& dir) {
     c->stop();
 }
 
+// An ACK older than ack_timeout_s is not sent: here a capture says that its
+// message left the air long before the core read it. The CP chat answer too.
+static void late_ack(const fs::path& dir) {
+    ScriptModem* m = nullptr;
+    auto c = make_core(dir, "NCS-A", m, [](CoreConfig& cfg) { cfg.ack_timeout_s = 120; });
+    auto burst = [](double ago, const std::string& bytes) {
+        const double now_s = std::chrono::duration<double>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        ModemDecode d;
+        d.bytes = bytes;
+        d.source = "a capture";
+        d.waveform = "110A";
+        d.start_unix = now_s - ago - 2;
+        d.end_unix = now_s - ago;
+        return d;
+    };
+    const auto late_lines = [&](const std::string& id) {
+        int n = 0;
+        for (auto& e : c->events(0, 1000))
+            if (e.msg_id == id &&
+                e.text.find("the ACK waited longer than 120 s (ack-timeout): not sent") != std::string::npos)
+                ++n;
+        return n;
+    };
+    m->decode(burst(1000, encode(msg_frame("STA-B-1", "STA-B", "NCS-A", "AN OLD ONE"))));
+    CHECK(wait_for([&] { return late_lines("STA-B-1") == 1; }));
+    m->decode(burst(1000, "chat|STA-C24020200555|NCS-A DE STA-C // \r\n\r\nHOW COPY\r\n\r\n // K 24-0202Z\r\n"));
+    CHECK(wait_for([&] { return late_lines("CHAT-STA-C24020200555") == 1; }));
+    CHECK(m->count() == 0);
+    CHECK(state_of(*c, "STA-B-1") == "received");
+    // A fresh one is answered.
+    m->decode(burst(0.5, encode(msg_frame("STA-B-2", "STA-B", "NCS-A", "A NEW ONE"))));
+    CHECK(wait_for([&] { return m->count() == 1; }));
+    m->finish();
+    c->stop();
+}
+
 // A new decoded burst must start clean even after incremental input.
 static void decoded_burst_after_fragment(const fs::path& dir) {
     ScriptModem* m = nullptr;
@@ -584,6 +621,7 @@ int main() {
     operator_hand(dir / "hand");
     tx_gap(dir / "gap");
     late_decode(dir / "late");
+    late_ack(dir / "lateack");
     keeps_copies(dir / "copies");
     decoded_burst_after_fragment(dir / "fragment");
     station_formats(dir / "formats");

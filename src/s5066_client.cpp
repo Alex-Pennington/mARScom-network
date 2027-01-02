@@ -502,8 +502,9 @@ bool SisControllerLink::submit(const SisSend& s, std::string* why, const ModeMet
     // far station), the all-stations address, delivery mode, TTL, the U_PDU.
     // With ARQ the controller names the far node itself, from the station its
     // ALE link reaches: the core holds no 5066 node address.
+    const uint32_t ttl = s.ttl_s && (!cfg_.ttl_seconds || s.ttl_s < cfg_.ttl_seconds) ? s.ttl_s : cfg_.ttl_seconds;
     const std::string req = s5066::unidata_request(s.priority & 0x0F, c->sap, s5066::kBroadcastAddress,
-                                                   controller_service_type(s.arq), cfg_.ttl_seconds, s.frame);
+                                                   controller_service_type(s.arq), ttl, s.frame);
     // Publish the mode immediately before its U_PDU, holding the connection
     // lock so another submission cannot interleave with the pair.
     if (s.automatic || c->mode_metadata || !s.payload_mode.empty() || !s.arq_peer.empty() || !s.to.empty()) {
@@ -523,9 +524,9 @@ bool SisControllerLink::submit(const SisSend& s, std::string* why, const ModeMet
     p.send = s;
     // A TTL of 0 is no limit of its own (A.2.1.6 (8)): the answer is waited for
     // until it comes or the connection drops.
-    p.deadline = cfg_.ttl_seconds == 0
+    p.deadline = ttl == 0
                      ? std::chrono::steady_clock::time_point::max()
-                     : std::chrono::steady_clock::now() + std::chrono::seconds(cfg_.ttl_seconds + cfg_.answer_grace_s);
+                     : std::chrono::steady_clock::now() + std::chrono::seconds(ttl + cfg_.answer_grace_s);
     c->pending.push_back(std::move(p));
     return true;
 }

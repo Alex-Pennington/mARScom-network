@@ -196,6 +196,7 @@ struct SisSend {
     std::string to;          // the message's recipient, told to the controller with every send
     bool automatic = false;  // SAP 14, else SAP 13
     uint8_t priority = 0;    // 0-15 (A.2.1.6 (2))
+    uint32_t ttl_s = 0;      // a shorter TTL for this send only (0: the link's)
     // ARQ (transmission mode 1, client delivery confirm): the controller's 5066
     // node delivers it to the station its ALE link reaches, and the confirm
     // means the far client has it (A.2.1.7). The message can require ARQ explicitly.
