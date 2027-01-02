@@ -91,6 +91,7 @@ struct FakeController {
     std::mutex mu;
     std::vector<JsonValue> got;              // every request, in order
     std::string reported_grants;            // explicit status fixture when set
+    bool no_radio = false;                  // status says radio = none
     std::set<std::string> live, grants;      // tokens not yet spent; standing grants
     std::vector<std::string> issued;         // every token given out
     std::vector<std::thread> keys;           // keys still running
@@ -250,7 +251,7 @@ struct FakeController {
             if (reported_grants.empty()) gs = "{" + gs + "}";
             else gs = reported_grants;
             return R"({"ok":true,)" + r + R"(,"key_cap":{"per_hour":6,"used":7,"resets_at":1797003660},"ready":true,"keyed":false,"ptt":"rts","grants":)" + gs +
-                   R"(,"why_not":["channel P1 is 13.579 MHz"],"keyer":{"state":"answering","ready":true,"why_not":[]},"waiting":[{"send":"K-9","service":"mars","channel":"P1","priority":60,"why":"waiting for the slot on 13.579 MHz"}],"dial_hz":13579246})";
+                   (no_radio ? R"(,"no_radio":true)" : "") + R"(,"why_not":["channel P1 is 13.579 MHz"],"keyer":{"state":"answering","ready":true,"why_not":[]},"waiting":[{"send":"K-9","service":"mars","channel":"P1","priority":60,"why":"waiting for the slot on 13.579 MHz"}],"dial_hz":13579246})";
         }
         return R"({"ok":false,"reason":"unknown cmd"})";
     }
@@ -1892,6 +1893,20 @@ int main() {
         CHECK(str(rc, "label") == "P1" && str(rc, "service") == "mars" && str(rc, "world") == "mars" &&
               str(rc, "since") == "2099-01-01T00:00:00Z" && str(rc, "source") == "controller");
         CHECK(!has(st, "5000"));
+        // A station with no transmitter: the status says no_radio, else it does not.
+        CHECK(!s.gk->controller_status().no_radio);
+        {
+            std::lock_guard<std::mutex> g(f.mu);
+            f.no_radio = true;
+        }
+        s.gk->refresh_radio();
+        CHECK(s.gk->controller_status().no_radio);
+        {
+            std::lock_guard<std::mutex> g(f.mu);
+            f.no_radio = false;
+        }
+        s.gk->refresh_radio();
+        CHECK(!s.gk->controller_status().no_radio);
         std::string ks = call(*s.core, {{"cmd", "key_status"}});
         JsonValue kc = sub(sub(parsed(ks), "station"), "channel");
         CHECK(str(kc, "label") == "P1" && str(kc, "service") == "mars" && str(kc, "source") == "controller");
